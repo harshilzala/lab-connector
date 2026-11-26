@@ -148,7 +148,10 @@ export function isVoidResult(value: string | null | undefined): boolean {
   // ABL9: a run of dots ("....."), optionally behind the "?" marker.
   if (/^\.+$/.test(raw)) return true;
   // Mindray: a run of asterisks ("****") - the instrument withheld the value.
-  if (/^[*]+$/.test(raw)) return true;
+  // Sysmex CS-2500: the same placeholder in the result's number format,
+  // "****.*" (PT sec) / "***.**" (INR) — no clot detected. 27 of these were
+  // filed to HINAI 16–17 Nov 2026 before this rule; HE2611170329 is one.
+  if (/^\*[*.]*$/.test(raw)) return true;
   // ABL9: any questionable value, numeric or not.
   if (raw.startsWith('?')) return true;
   return false;

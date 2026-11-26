@@ -31,6 +31,7 @@ import {
   groupPendingByBarcode,
   mergePending,
   normalizePending,
+  unwrapRows,
 } from '../hmis/pending.js';
 import { assayKey } from '../codec/astm/records.js';
 import { encodeTestCode } from '../codec/kermit/vitros250.js';
@@ -78,6 +79,9 @@ const REFUSED_RETRY_MS = 10 * 60_000;
  *  lane (GenX UAT answers in 0.5–15 s). HINAI, the first lane, is always
  *  waited for in full. */
 const HOST_QUERY_OTHER_LANE_MS = 5_000;
+/** Order poll: how long a cycle waits for a lane after the first one (see pollOrders). */
+const POLL_OTHER_LANE_MS = 5_000;
+const delay = (ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); t.unref?.(); });
 
 /** How long the console's "tubes waiting" figure is reused before the order
  *  store is read again. */
@@ -379,6 +383,12 @@ export class AnalyzerRuntime {
   private pollTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private polling = false;
+  /** A tick arrived while a cycle was running: run again as soon as it ends
+   *  instead of idling until the next tick (cycles past intervalMs). */
+  private pollAgain = false;
+  /** A non-first lane's poll still running past POLL_OTHER_LANE_MS: kept and
+   *  used by a later cycle instead of asking that lane again. */
+  private pollInFlight = new Map<Lane, { calls: { eqCode: string; result: Promise<unknown> }[]; all: Promise<unknown> }>();
   private lastPollAt: string | null = null;
   private lastPollError: string | null = null;
   private downloadedCount = 0;
@@ -997,7 +1007,10 @@ export class AnalyzerRuntime {
   // Single mode pushes as it reads, exactly as before.
   // ---------------------------------------------------------------------------
   private async pollOrders(): Promise<void> {
-    if (this.polling) return; // a slow gateway must not stack ticks
+    if (this.polling) {
+      this.pollAgain = true; // a slow gateway must not stack ticks — one catch-up run instead
+      return;
+    }
     this.polling = true;
     const { lookbackDays } = this.cfg.orderPoll;
     const neverDownload = this.neverDownload();
@@ -1007,22 +1020,63 @@ export class AnalyzerRuntime {
     const tally: PollTally = { samples: 0, pushed: 0, held: 0, notOurs: 0, notInterfaced: 0, refused: 0 };
     const collected = this.both ? new Map<string, { order: StoredOrder; newCodes: string[]; eqCode: string }>() : null;
     const laneErrors: string[] = [];
+    // Every request of this cycle goes out at once; the answers are then
+    // processed in the same lane / code / site / day order as before. Asked one
+    // after another, a slow HINAI or GenX call (15 s timeout each) stretched a
+    // cycle to 40–100 s, and HMIS shows a new EC026 APTT row for only 0–35 s
+    // before moving it — ZC2611180102, HE2611180390, HE2611180400 were never
+    // seen (18 Nov 2026). Same number of calls, cycle = the slowest one.
+    type Fetched = { ok: true; body: Awaited<ReturnType<HmisGateway['getPending']>> } | { ok: false; err: unknown };
+    const plan = this.lanes.map((lane) => {
+      const carried = this.pollInFlight.get(lane);
+      if (carried) return { lane, calls: carried.calls as { eqCode: string; result: Promise<Fetched> }[], carried: true };
+      const gw = this.gateway(lane);
+      const sites = gw.ignoresPollFilters ? [undefined] : this.siteIds();
+      const days = gw.ignoresPollFilters ? 0 : lookbackDays;
+      const calls: { eqCode: string; result: Promise<Fetched> }[] = [];
+      for (const eqCode of this.equipmentCodes()) {
+        for (const siteId of sites) {
+          for (let daysAgo = 0; daysAgo <= days; daysAgo++) {
+            const result: Promise<Fetched> = gw
+              .getPending({
+                sampleId: '',
+                eqCode,
+                siteId,
+                showCulture: this.cfg.showCulture,
+                date: formatApiDateDaysAgo(daysAgo),
+              })
+              .then((body) => ({ ok: true as const, body }), (err: unknown) => ({ ok: false as const, err }));
+            calls.push({ eqCode, result });
+          }
+        }
+      }
+      return { lane, calls, carried: false };
+    });
     try {
-      for (const lane of this.lanes) {
-        const gw = this.gateway(lane);
-        const sites = gw.ignoresPollFilters ? [undefined] : this.siteIds();
-        const days = gw.ignoresPollFilters ? 0 : lookbackDays;
+      for (const [index, { lane, calls }] of plan.entries()) {
+        // Both mode: the first lane is always waited for. Another lane (GenX
+        // UAT down or slow, 15 s timeouts) must not hold up the next cycle —
+        // it held EC026's HINAI polls 30+ s apart (18 Nov 2026). Past the
+        // deadline its answer is kept for a later cycle, not asked again.
+        if (index > 0) {
+          const all = Promise.all(calls.map((c) => c.result));
+          // A call carried over from an earlier cycle has had its wait already.
+          const wait = plan[index]!.carried ? 0 : POLL_OTHER_LANE_MS;
+          const ready = await Promise.race([all.then(() => true), delay(wait).then(() => false)]);
+          if (!ready) {
+            if (!this.pollInFlight.has(lane)) this.pollInFlight.set(lane, { calls, all });
+            this.log.debug({ lane }, 'order poll: lane slow — its answer is used on a later cycle');
+            continue;
+          }
+          this.pollInFlight.delete(lane);
+        }
         try {
-          for (const eqCode of this.equipmentCodes()) {
-            for (const siteId of sites) {
-              for (let daysAgo = 0; daysAgo <= days; daysAgo++) {
-                const body = await gw.getPending({
-                  sampleId: '',
-                  eqCode,
-                  siteId,
-                  showCulture: this.cfg.showCulture,
-                  date: formatApiDateDaysAgo(daysAgo),
-                });
+          for (const { eqCode, result } of calls) {
+            {
+              {
+                const got = await result;
+                if (!got.ok) throw got.err;
+                const body = got.body;
                 const groups = groupPendingByBarcode(body, {
                   eqCode,
                   equipmentId: this.cfg.equipmentId ?? null,
@@ -1092,6 +1146,10 @@ export class AnalyzerRuntime {
       this.log.error({ err: this.lastPollError }, 'order poll failed — new orders are not reaching this analyzer');
     } finally {
       this.polling = false;
+      if (this.pollAgain && this.pollTimer) {
+        this.pollAgain = false;
+        setImmediate(() => void this.pollOrders());
+      }
     }
   }
 
@@ -2110,6 +2168,78 @@ export class AnalyzerRuntime {
     return this.cfg.protocol === 'kermit' ? encodeTestCode(code) !== null : true;
   }
 
+  /**
+   * LOCAL-PATCH-APTT-ADOPT (2026-11-18, approved by the lab). HMIS routes some
+   * APTT orders for our HE/ZC tubes to other equipment lists only and never to
+   * EC026 (ZC2611180113: 163 polls, HE2611180441: 370 polls, never under
+   * EC026), so the CS-2500 ran PT only. HMIS does accept an APTT result filed
+   * as EC026 / APTT-FS / parameter 9504 against the order's labResultId even
+   * when EC026 is not listing it (HE2611180402/436/444/450 cleared that way).
+   *
+   * When the CS-2500 asks about a tube whose saved EC026 order has no APTT-FS,
+   * read the tube's pending APTT order from HINAI (any equipment list, OUR
+   * sites only) and save it as an EC026 APTT-FS row: same labResultId and
+   * labServiceId, EC026's equipmentId / ip / port, parameter 9504. Nothing is
+   * ever filed or acknowledged under another equipment. The LOCAL-PATCH-APTT
+   * block below then programs it, and the filer files it from the saved row.
+   */
+  private async adoptApttOrder(lookup: string, pending: PendingOrders): Promise<void> {
+    const APTT_ID = 'APTT-FS';
+    const APTT_PARAMETER_EC026 = 9504;
+    try {
+      const saved = this.orders.get(lookup);
+      const has = (codes: readonly string[]) => codes.some((c) => c.toUpperCase() === APTT_ID);
+      if (has(pending.testCodes) || (saved && has(saved.rows.map((x) => x.identifier)))) return;
+      // EC026's own equipmentId, from an EC026 row of this tube (PT) or any saved row.
+      const ecItem = pending.ackItems.find((a) => a.equipmentId != null) ?? saved?.rows.find((x) => x.equipmentId != null);
+      const equipmentId = ecItem?.equipmentId ?? this.cfg.equipmentId ?? null;
+      if (equipmentId == null) return;
+      const gw = this.gateway('hinai');
+      const sites = this.siteIds().filter((x): x is string => !!x);
+      const bodies = await Promise.all(
+        (sites.length ? sites : [undefined]).map((siteId) =>
+          gw.getPending({ sampleId: lookup, eqCode: '', siteId }).catch(() => null),
+        ),
+      );
+      const ours = new Set(sites);
+      const rows = bodies.flatMap((b) => (b ? unwrapRows(b) : [])).filter((row) => {
+        const r = row as Record<string, unknown>;
+        if (String(r.SampleID ?? r.sampleId ?? '').trim().toUpperCase() !== lookup) return false;
+        if (r.isTransmitted === true) return false;
+        if (ours.size && r.siteId != null && !ours.has(String(r.siteId))) return false; // other locations' tubes: never
+        return r.serviceCode === 'HEM0000006' || /Activated Partial Thromboplastin/i.test(String(r.labServiceName ?? ''));
+      });
+      const src = rows.find((row) => (row as Record<string, unknown>).labResultId != null) as Record<string, unknown> | undefined;
+      if (!src) return;
+      const row = {
+        ...src,
+        equipmentCode: this.cfg.equipmentCode,
+        eqIdntifier: APTT_ID,
+        parameterId: APTT_PARAMETER_EC026,
+        equipmentId,
+        ipAddress: this.ackIpAddress,
+        portNo: this.ackPortNo,
+        isTransmitted: false,
+      };
+      const adopted = normalizePending({ status: 'success', data: [row] }, {
+        sampleId: lookup,
+        eqCode: this.cfg.equipmentCode,
+        equipmentId,
+        ipAddress: this.ackIpAddress,
+        portNo: this.ackPortNo,
+        source: 'hinai',
+      });
+      if (!adopted.found) return;
+      this.orders.upsert(lookup, adopted, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
+      this.log.warn(
+        { barcode: lookup, labResultId: src.labResultId, fromEquipment: src.equipmentCode, fromParameter: src.parameterId },
+        'LOCAL PATCH: APTT order not listed under EC026 — saved as EC026 APTT-FS (parameter 9504) for this tube',
+      );
+    } catch (err) {
+      this.log.warn({ barcode: lookup, err: String(err) }, 'LOCAL PATCH APTT adopt failed');
+    }
+  }
+
   private async answerQuery(query: HostQuery): Promise<void> {
     const barcode = query.sampleId;
     // HMIS matches barcodes case-sensitively; look up with the canonical
@@ -2150,6 +2280,7 @@ export class AnalyzerRuntime {
       // offered, so a barcode HMIS cannot see right now is still answered
       // from there — the rule resolveOrderRows already applies when filing.
       // Only a barcode neither side knows gets the empty download.
+      if (this.cfg.id === 'sysmex-cs2500') await this.adoptApttOrder(lookup, pending);
       const stored = pending.found ? null : this.orders.get(lookup);
       let source = pending.found ? pending : stored?.rows.length ? stored : null;
 

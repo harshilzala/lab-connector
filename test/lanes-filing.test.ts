@@ -338,6 +338,8 @@ try {
   // ---- 5) no cross-lane hold: a tube in one lane only -------------------------
   await sendResult(B, { B12: '500' });
   await until('B filed in HINAI straight away', () => hinaiFor(B).length >= 1);
+  // The post reaches the mock before the connector records it: wait for the record.
+  await until('B recorded as filed in HINAI', () => stored(B)?.values.B12?.lanes?.hinai?.labResultId != null);
   {
     assert.equal(genxFor(B).length + genxResultCalls.filter((a) => a === acc(B)).length, 0, 'nothing posted to GenX — it has no order');
     const v = stored(B)!.values.B12!;

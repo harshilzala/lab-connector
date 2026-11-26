@@ -145,7 +145,10 @@ export class TcpTransport extends EventEmitter implements Transport {
     socket.on('data', (chunk) => this.emit('data', chunk));
     socket.on('error', (err) => this.emit('error', err));
     socket.on('close', () => {
-      if (this.socket === socket) this.socket = null;
+      // A stale peer replaced by a newer connection closes late; its close must not
+      // reset the link state the new connection is already using.
+      if (this.socket !== socket) return;
+      this.socket = null;
       this.emit('close');
     });
     this.emit('connect');
