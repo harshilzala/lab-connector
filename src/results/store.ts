@@ -1,8 +1,9 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Logger } from '../logger.js';
 import type { HmisResultUpload } from '../types.js';
 import { safeSpoolId } from '../queue/spool.js';
+import { FileTextCache } from '../queue/file-cache.js';
 import { normalizeBarcode } from '../mapping/mapper.js';
 import type { Lane } from '../hmis/lanes.js';
 
@@ -352,13 +353,24 @@ export function summarize(s: StagedSample, lanes?: readonly Lane[]): StagedSumma
 }
 
 export class ResultStore {
+  /** File text kept in memory (see FileTextCache). */
+  private readonly files_: FileTextCache;
+  /** Attempt counters not yet written: a pass that changes nothing but the
+   *  count no longer rewrites the file (14 % + 9 % of the CPU on 19 Nov 2026).
+   *  Applied on every read; written with the next real change. */
+  private readonly unsavedAttempts = new Map<string, { attempts: number; lastAttemptAt: string }>();
+
   constructor(
     private readonly dir: string,
     private readonly log: Logger,
     /** The analyzer's CURRENT HMIS lanes — see isFiled. Omitted = filedAt
      *  alone decides, as before lanes existed. */
     readonly lanes?: readonly Lane[],
+    /** How long a file read from disk is trusted before it is stat-checked
+     *  again. 0 = every read (tests that edit the files by hand). */
+    opts: { revalidateMs?: number } = {},
   ) {
+    this.files_ = new FileTextCache(opts.revalidateMs);
     mkdirSync(dir, { recursive: true });
   }
 
@@ -703,6 +715,12 @@ export class ResultStore {
     if (!s) return;
     s.attempts += 1;
     s.lastAttemptAt = at;
+    if (s.lastError === outcome.error && !outcome.checkedHmis) {
+      // Nothing that filing decisions read has changed (lastCheckedAt drives the
+      // re-check interval and is always written): keep the count in memory.
+      this.unsavedAttempts.set(this.pathOf(barcode), { attempts: s.attempts, lastAttemptAt: at });
+      return;
+    }
     s.lastError = outcome.error;
     if (outcome.checkedHmis) s.lastCheckedAt = at;
     this.write(s);
@@ -751,8 +769,11 @@ export class ResultStore {
   }
 
   remove(barcode: string): boolean {
+    const path = this.pathOf(barcode);
+    this.files_.forget(path);
+    this.unsavedAttempts.delete(path);
     try {
-      unlinkSync(this.pathOf(barcode));
+      unlinkSync(path);
       return true;
     } catch {
       return false;
@@ -824,10 +845,9 @@ export class ResultStore {
    * the console; one that already filed costs nothing.
    */
   private read(path: string): StagedSample | null {
-    let raw: string;
-    try {
-      raw = readFileSync(path, 'utf8');
-    } catch {
+    const raw = this.files_.read(path);
+    if (raw === null) {
+      this.unsavedAttempts.delete(path);
       return null; // gone between readdir and here — nothing to quarantine
     }
     try {
@@ -835,6 +855,11 @@ export class ResultStore {
       if (!s || typeof s.barcode !== 'string' || typeof s.values !== 'object') {
         this.quarantine(path, 'staged result file is not a staged sample');
         return null;
+      }
+      const unsaved = this.unsavedAttempts.get(path);
+      if (unsaved && unsaved.attempts > (s.attempts ?? 0)) {
+        s.attempts = unsaved.attempts;
+        s.lastAttemptAt = unsaved.lastAttemptAt;
       }
       return s;
     } catch (err) {
@@ -847,6 +872,8 @@ export class ResultStore {
   private quarantine(path: string, why: string): void {
     const dir = join(this.dir, 'corrupt');
     const dst = join(dir, `${basename(path)}.${Date.now()}`);
+    this.files_.forget(path);
+    this.unsavedAttempts.delete(path);
     try {
       mkdirSync(dir, { recursive: true });
       renameSync(path, dst);
@@ -861,8 +888,7 @@ export class ResultStore {
 
   private write(s: StagedSample): void {
     const path = this.pathOf(s.barcode);
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(s), 'utf8');
-    renameSync(tmp, path);
+    this.files_.write(path, JSON.stringify(s));
+    this.unsavedAttempts.delete(path);
   }
 }

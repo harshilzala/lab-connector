@@ -114,6 +114,9 @@ const MAX_CONSECUTIVE_ERRORS = 3;
 /** Both mode: how long after a tube's first result a lane other than the
  *  first (GenX) with NO order for it is still asked per barcode (at
  *  recheckMs). After that only that lane's order poll brings the order in. */
+/** Filing: how long a lane after the first is waited for before the pass goes on without it. */
+const OTHER_LANE_FILING_WAIT_MS = 3_000;
+const wait = (ms: number) => new Promise<void>((res) => { const t = setTimeout(res, ms); t.unref?.(); });
 const MISSING_LANE_LOOKUP_MS = 6 * 60 * 60_000;
 
 export class StagedFiler {
@@ -165,9 +168,29 @@ export class StagedFiler {
       }
       this.followUp.clear();
       let consecutiveErrors = 0;
-      for (const sample of targets) {
+      // A result that arrives DURING this pass is filed next, not after the
+      // whole backlog and the next timer tick. EC013, 18 Nov 2026: ~244
+      // tubes waiting for an order made each new ABL800 result wait 20–60 s.
+      const queue = targets.map((s) => ({ sample: s, why: reason, forced: only !== undefined }));
+      while (queue.length) {
+        // Let socket I/O run between samples. A sample settled from the local
+        // stores never leaves the microtask queue, so without this a whole
+        // pass ran without ACKing an analyzer frame: the U-WAM, 19 Nov 2026,
+        // gave up mid-message and reconnected 48 times, dropping results.
+        await new Promise<void>((r) => setImmediate(r));
+        if (this.followUp.size) {
+          const urgent = [...this.followUp].reverse();
+          this.followUp.clear();
+          for (const b of urgent) {
+            const s = this.deps.store.get(b);
+            if (!s) continue;
+            for (let i = queue.length - 1; i >= 0; i--) if (queue[i]!.sample.barcode === b) queue.splice(i, 1);
+            queue.unshift({ sample: s, why: 'message', forced: true });
+          }
+        }
+        const { sample, why, forced } = queue.shift()!;
         report.samples++;
-        const outcome = await this.fileOne(sample, reason, only !== undefined);
+        const outcome = await this.fileOne(sample, why, forced);
         if (outcome === 'error') {
           report.errors++;
           // Both mode stops a failing LANE, not the pass (see laneFailures).
@@ -194,6 +217,9 @@ export class StagedFiler {
       return report;
     } finally {
       this.running = false;
+      // Arrived during the very last sample of the pass: file it now.
+      const next = this.followUp.values().next();
+      if (!next.done) setImmediate(() => void this.run('message', next.value));
     }
   }
 
@@ -453,16 +479,25 @@ export class StagedFiler {
     const refreshed = new Set<Lane>();
     const downNote = (lane: Lane) => `${laneLabel(lane)}: gateway failing — tried again on the next pass`;
 
+    /** A lane given up on for this pass (too slow): its late answer is ignored
+     *  here — the order cache it fills is used by the next pass. */
+    const abandoned = new Set<Lane>();
+    const put = <V>(m: Map<Lane, V>, lane: Lane, v: V) => {
+      if (!abandoned.has(lane)) m.set(lane, v);
+    };
+    const mark = (set: Set<Lane>, lane: Lane) => {
+      if (!abandoned.has(lane)) set.add(lane);
+    };
     const lookup = async (lane: Lane, refresh: boolean): Promise<void> => {
       if (this.laneDown(lane)) {
         // D4: a lane that is failing this pass is not asked again, but what
         // the cache already knows about the tube still counts.
         try {
-          rows.set(lane, await lanes.orderRows(lane, barcode, { refresh: false, cachedOnly: true }));
+          put(rows, lane, await lanes.orderRows(lane, barcode, { refresh: false, cachedOnly: true }));
         } catch {
-          rows.set(lane, rows.get(lane) ?? []);
+          put(rows, lane, rows.get(lane) ?? []);
         }
-        deferred.add(lane);
+        mark(deferred, lane);
         return;
       }
       try {
@@ -470,26 +505,26 @@ export class StagedFiler {
         // fell through to a live lookup on EVERY pass (every 15 s, for every
         // waiting sample) — GenX answered that with HTTP 429 (240/min).
         // Live lookups happen only as `refresh`, at the recheck cadence.
-        rows.set(lane, await lanes.orderRows(lane, barcode, refresh ? { refresh: true } : { refresh: false, cachedOnly: true }));
+        put(rows, lane, await lanes.orderRows(lane, barcode, refresh ? { refresh: true } : { refresh: false, cachedOnly: true }));
         if (refresh) {
-          refreshed.add(lane);
-          checked = true;
+          mark(refreshed, lane);
+          if (!abandoned.has(lane)) checked = true;
         }
         this.laneFailures.set(lane, 0);
       } catch (err) {
         this.laneFailed(lane);
         // Whatever the cache holds still shows whether the lane has the tube.
-        if (!rows.has(lane)) {
+        if (!rows.has(lane) && !abandoned.has(lane)) {
           try {
-            rows.set(lane, await lanes.orderRows(lane, barcode, { refresh: false, cachedOnly: true }));
+            put(rows, lane, await lanes.orderRows(lane, barcode, { refresh: false, cachedOnly: true }));
           } catch {
-            rows.set(lane, []);
+            put(rows, lane, []);
           }
         }
         // D4: with the tube in the cache this lane is just deferred — the
         // other lane files, this one waits; with nothing cached it is unknown.
-        if ((rows.get(lane) ?? []).length) deferred.add(lane);
-        else errors.set(lane, `${laneLabel(lane)}: ${errText(err)}`);
+        if ((rows.get(lane) ?? []).length) mark(deferred, lane);
+        else put(errors, lane, `${laneLabel(lane)}: ${errText(err)}`);
       }
     };
 
@@ -503,9 +538,27 @@ export class StagedFiler {
     //    The FIRST lane (HINAI) keeps its recheck with no age limit: an
     //    analyzer without a HINAI order poll (Maglumi) relies on it.
     const young = Date.now() - Date.parse(sample.firstReceivedAt) < MISSING_LANE_LOOKUP_MS;
-    for (const lane of names) {
+    // All lanes are asked at once. The first lane (HINAI) is always waited
+    // for; another lane gets OTHER_LANE_FILING_WAIT_MS, then is treated as
+    // deferred for this pass so a slow GenX never holds up the HINAI filing
+    // (LB2611180882: 16 s GenX lookup before HINAI was posted, 18 Nov 2026).
+    const stepFor = async (lane: Lane) => {
       await lookup(lane, false);
       if (!errors.has(lane) && !deferred.has(lane) && (rows.get(lane) ?? []).length === 0 && may && (young || forced || lane === names[0])) await lookup(lane, true);
+    };
+    const steps = names.map((lane) => ({ lane, done: stepFor(lane) }));
+    for (const [i, { lane, done }] of steps.entries()) {
+      if (i === 0) {
+        await done;
+        continue;
+      }
+      const inTime = await Promise.race([done.then(() => true), wait(OTHER_LANE_FILING_WAIT_MS).then(() => false)]);
+      if (!inTime) {
+        abandoned.add(lane);
+        if (!rows.has(lane)) rows.set(lane, []);
+        deferred.add(lane);
+        errors.delete(lane);
+      }
     }
 
     // 2a. Patient cross-check (C2): the two systems must name the same

@@ -776,6 +776,120 @@ await check('host query with a slow GenX (8 s): the analyzer is answered within 
   assert.deepEqual(sorted((sent[0]![0] as { testCodes: string[] }).testCodes), ['CREA', 'GLU', 'UREA']);
 });
 
+await check('order poll asks every lane/day at once: slow HINAI + slow GenX cost the slowest call, not the sum', async () => {
+  // EC026, 18 Nov 2026: one-by-one requests stretched a poll cycle to 40–100 s and
+  // missed APTT rows HMIS showed for only seconds.
+  const H = new FakeLane('hinai');
+  const G = new FakeLane('genx');
+  H.add('Q20', 'APTT-FS', 1);
+  G.add('Q21', 'GLU', 2);
+  H.delayMs = 1000;
+  G.delayMs = 1500;
+  const { inner } = runtime(newSpool('poll-parallel'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
+  const t0 = Date.now();
+  await inner.pollOrders();
+  const took = Date.now() - t0;
+  // one-by-one: 2 HINAI days x 1000 + GenX 1500 = 3500 ms
+  assert.ok(took < 2600, `poll cycle took ${took} ms`);
+  const store = (inner as unknown as { orders: { get(b: string): unknown } }).orders;
+  assert.ok(store.get('Q20'), 'the HINAI row is stored');
+  assert.ok(store.get('Q21'), 'the GenX row is stored');
+  // One lane failing still leaves the other's rows stored (both mode).
+  H.delayMs = 0;
+  G.delayMs = 0;
+  H.add('Q22', 'APTT-FS', 3);
+  G.failLookup = true;
+  await inner.pollOrders();
+  assert.ok(store.get('Q22'), 'HINAI rows stored while GenX fails');
+});
+
+await check('order poll with GenX down (8 s): HINAI polled on time, GenX answer used on a later cycle', async () => {
+  const H = new FakeLane('hinai');
+  const G = new FakeLane('genx');
+  H.add('Q30', 'APTT-FS', 1);
+  G.add('Q31', 'GLU', 2);
+  G.delayMs = 8000;
+  const { inner } = runtime(newSpool('poll-genx-down'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
+  const store = (inner as unknown as { orders: { get(b: string): unknown } }).orders;
+  const t0 = Date.now();
+  await inner.pollOrders();
+  const took = Date.now() - t0;
+  assert.ok(took < 6500, `cycle took ${took} ms — must not wait the full 8 s for GenX`);
+  assert.ok(store.get('Q30'), 'HINAI rows stored');
+  assert.ok(!store.get('Q31'), 'GenX not answered yet');
+  G.delayMs = 0;
+  await new Promise((r) => setTimeout(r, 3500)); // the first GenX call finishes
+  await inner.pollOrders();
+  assert.ok(store.get('Q31'), 'the late GenX answer is used by the next cycle');
+});
+
+await check('CS-2500 APTT adopt: APTT listed only under another equipment -> programmed and filed as EC026 / 9504, our sites only', async () => {
+  // ZC2611180113 / HE2611180441, 18 Nov 2026: HMIS never listed the APTT under EC026.
+  const H = new FakeLane('hinai');
+  const G = new FakeLane('genx');
+  const aptt = { serviceCode: 'HEM0000006', labServiceName: 'Activated Partial Thromboplastin Time(APTT)', labServiceId: 252 };
+  H.add('ZC1', 'PT-THS', 34, { equipmentCode: 'EC026', equipmentId: 235274374, labResultId: 100, labServiceId: 286, siteId: 3562087 });
+  H.add('ZC1', 'X', 392, { ...aptt, equipmentCode: 'EQA001', eqIdntifier: undefined, equipmentId: 95034888, labResultId: 200, siteId: 3562087 });
+  H.add('ZC1', 'X', 9505, { ...aptt, equipmentCode: 'ECV009', eqIdntifier: undefined, equipmentId: 234035180, labResultId: 200, siteId: 3562087 });
+  // Another location's tube: its APTT must never be adopted.
+  H.add('OT1', 'PT-THS', 34, { equipmentCode: 'EC026', equipmentId: 235274374, labResultId: 300, labServiceId: 286, siteId: 2 });
+  H.add('OT1', 'X', 9505, { ...aptt, equipmentCode: 'ECV009', eqIdntifier: undefined, equipmentId: 234035180, labResultId: 400, siteId: 999 });
+  const { inner } = runtime(newSpool('aptt-adopt'), 'hinai', H, G, { id: 'sysmex-cs2500', equipmentCode: 'EC026', siteIds: ['2', '3562087'] });
+  const sent: Array<{ testCodes: string[] }>[] = [];
+  inner.link.sendOrders = async (o) => { sent.push(o as never); };
+  await inner.answerQuery({ sampleId: 'ZC1', testCodes: [], specimenIdField: 'ZC1' } as HostQuery);
+  assert.ok(sent[0]![0]!.testCodes.includes('APTT-FS'), `APTT programmed (${JSON.stringify(sent[0])})`);
+  const row = inner.orders.get('ZC1')!.rows.find((r) => r.identifier === 'APTT-FS') as unknown as Record<string, unknown>;
+  assert.equal(row.labResultId, 200, 'the own APTT order number of the tube');
+  assert.equal(row.parameterId, 9504, 'the EC026 APTT parameter');
+  assert.equal(row.equipmentId, 235274374, 'filed as EC026, never as the other equipment');
+  assert.equal(row.labServiceId, 252);
+  // The result files against the adopted row.
+  stage(inner, 'ZC1', { 'APTT-FS': '29.0' });
+  await pass(inner);
+  const p = H.posted.find((x) => x.identifier === 'APTT-FS') as unknown as Record<string, unknown> | undefined;
+  assert.ok(p, `APTT filed (${JSON.stringify(H.posted)})`);
+  assert.equal(p!.labResultId, 200);
+  assert.equal(p!.parameterId, 9504);
+  // Other location: not adopted.
+  sent.length = 0;
+  await inner.answerQuery({ sampleId: 'OT1', testCodes: [], specimenIdField: 'OT1' } as HostQuery);
+  assert.ok(!sent[0]![0]!.testCodes.includes('APTT-FS'), 'APTT of another site is not adopted');
+});
+
+await check('filing with GenX slow (8 s): the HINAI result is posted within ~3 s', async () => {
+  // EC013, LB2611180882 (18 Nov 2026): a 16 s GenX lookup ran before HINAI was posted.
+  const H = new FakeLane('hinai');
+  const G = new FakeLane('genx');
+  H.add('B1', 'pH', 1);
+  G.delayMs = 8000;
+  const { inner } = runtime(newSpool('slow-genx-filing'), 'both', H, G);
+  stage(inner, 'B1', { pH: '7.40' });
+  const t0 = Date.now();
+  await inner.filer.run('message', 'B1');
+  const took = Date.now() - t0;
+  assert.ok(H.postedFor('B1').length === 1, 'posted to HINAI');
+  assert.ok(took < 5000, `HINAI filed in ${took} ms, not after GenX`);
+});
+
+await check('a result arriving during a long pass is filed next, not after the backlog', async () => {
+  const H = new FakeLane('hinai');
+  const G = new FakeLane('genx');
+  const { inner } = runtime(newSpool('urgent-follow-up'), 'hinai', H, G);
+  for (let i = 0; i < 8; i++) stage(inner, `W${i}`, { pH: '7.30' }); // no order anywhere: the backlog
+  H.delayMs = 400; // every live lookup is slow: the pass takes > 3 s
+  const pass = inner.filer.run('timer');
+  await new Promise((r) => setTimeout(r, 300));
+  H.add('N1', 'pH', 9);
+  stage(inner, 'N1', { pH: '7.41' });
+  void inner.filer.run('message', 'N1');
+  const t0 = Date.now();
+  await until('N1 posted', () => H.postedFor('N1').length === 1, 10000);
+  const took = Date.now() - t0;
+  assert.ok(inner.filer.running, `N1 filed while the backlog pass was still running (${took} ms)`);
+  await pass;
+});
+
 await check('one run per assay: same tube in HINAI and GenX, two spellings of one assay -> the analyzer is asked once', async () => {
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');

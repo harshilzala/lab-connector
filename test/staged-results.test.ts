@@ -33,7 +33,7 @@ const check = (ok: boolean, msg: string) => {
 const dir = mkdtempSync(join(tmpdir(), 'staged-'));
 const log = logger.child({ test: 'staged' });
 log.level = 'silent';
-const store = new ResultStore(join(dir, 'results'), log);
+const store = new ResultStore(join(dir, 'results'), log, undefined, { revalidateMs: 0 }); // the checks below edit the files by hand
 
 // ---- a fake HMIS: orders per barcode, and a record of what was posted -------
 const orders = new Map<string, MirthAcknowledgeItem[]>();

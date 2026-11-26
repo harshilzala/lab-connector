@@ -59,6 +59,11 @@ export class AstmLink extends EventEmitter implements ProtocolLink {
   async start(): Promise<void> {
     this.transport.on('data', this.onDataBound);
     this.transport.on('error', (e: Error) => this.emit('error', e));
+    // A new or lost connection ends whatever transfer was in flight. Without this a
+    // socket dropped mid-message left `receiving` set with expectedFrameNo=3, and the
+    // analyzer's next session (frame 1) was NAKed forever — EC022, 18 Nov 2026.
+    this.transport.on('connect', () => this.resetReceive('connection opened'));
+    this.transport.on('close', () => this.resetReceive('connection closed'));
     await this.transport.start();
   }
 
@@ -107,12 +112,15 @@ export class AstmLink extends EventEmitter implements ProtocolLink {
       const b = this.rx[0]!;
 
       if (b === ENQ) {
-        if (this.mode !== 'receiving') {
-          this.mode = 'receiving';
-          this.rxRecords = [];
-          this.partialRecord = '';
-          this.expectedFrameNo = 1;
+        // ENQ always opens a fresh session: one arriving mid-transfer means the
+        // sender abandoned the old one (timeout, reconnect), so drop the partial.
+        if (this.mode === 'receiving' && (this.rxRecords.length > 0 || this.partialRecord || this.expectedFrameNo !== 1)) {
+          this.opts.logger.warn({ droppedRecords: this.rxRecords.length }, 'ASTM ENQ during an unfinished transfer — starting a new session');
         }
+        this.mode = 'receiving';
+        this.rxRecords = [];
+        this.partialRecord = '';
+        this.expectedFrameNo = 1;
         this.rx = this.rx.subarray(1);
         this.writeByte(ACK);
         progressed = true;
@@ -177,6 +185,17 @@ export class AstmLink extends EventEmitter implements ProtocolLink {
       this.opts.logger.warn({ fn, expected }, 'ASTM frame number out of sequence → NAK');
       this.writeByte(NAK);
     }
+  }
+
+  private resetReceive(why: string): void {
+    if (this.mode === 'receiving' && (this.rxRecords.length > 0 || this.partialRecord)) {
+      this.opts.logger.warn({ droppedRecords: this.rxRecords.length, why }, 'ASTM transfer cut off — partial message dropped');
+    }
+    this.mode = 'idle';
+    this.rxRecords = [];
+    this.partialRecord = '';
+    this.expectedFrameNo = 1;
+    if (!this.controlResolver) this.rx = Buffer.alloc(0);
   }
 
   private finalizeReceive(): void {

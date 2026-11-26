@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { Logger } from '../logger.js';
 import type { MirthAcknowledgeItem, PatientDemographics, PendingOrders } from '../types.js';
 import { safeSpoolId } from '../queue/spool.js';
+import { FileTextCache } from '../queue/file-cache.js';
 import type { Lane } from '../hmis/lanes.js';
 
 // =============================================================================
@@ -322,6 +323,7 @@ export class OrderStore {
         }
         if (stamp >= cutoff) continue;
         rmSync(path);
+        this.texts.forget(path);
         removed++;
       } catch (err) {
         this.logger.warn({ path, err: err instanceof Error ? err.message : String(err) }, 'could not sweep an order entry');
@@ -390,9 +392,13 @@ export class OrderStore {
     return join(this.dir, `${safeSpoolId(key)}.json`);
   }
 
+  /** Order file text kept in memory, re-validated by stat (see FileTextCache). */
+  private readonly texts = new FileTextCache();
+
   private read(key: string): StoredOrder | null {
     try {
-      const raw = readFileSync(this.fileFor(key), 'utf8');
+      const raw = this.texts.read(this.fileFor(key));
+      if (raw === null) return null;
       const o = JSON.parse(raw) as StoredOrder;
       if (!o || !Array.isArray(o.rows)) return null;
       // The file name is a LOSSY fold of the barcode: safeSpoolId rewrites the
@@ -418,10 +424,8 @@ export class OrderStore {
   }
 
   private write(order: StoredOrder): void {
-    const path = this.fileFor(order.barcode);
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(order, null, 2));
-    renameSync(tmp, path); // atomic on the same volume
+    // temp file + rename inside: atomic on the same volume
+    this.texts.write(this.fileFor(order.barcode), JSON.stringify(order, null, 2));
   }
 
   private listFiles(): string[] {

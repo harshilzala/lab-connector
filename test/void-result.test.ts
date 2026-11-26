@@ -20,6 +20,16 @@ assert.ok(isVoidResult('  '));
 assert.ok(!isVoidResult('0'));
 assert.ok(!isVoidResult('<0.02'));
 assert.ok(!isVoidResult('4.700'));
+// Mindray "****" and the Sysmex CS-2500's number-shaped placeholder (no clot):
+// HE2611170329 filed "****.*" / "***.**" to HINAI on 17 Nov 2026.
+assert.ok(isVoidResult('****'));
+assert.ok(isVoidResult('****.*'));
+assert.ok(isVoidResult('***.**'));
+assert.ok(isVoidResult(' ****.* '));
+assert.ok(!isVoidResult('10.9'), 'a real PT');
+assert.ok(!isVoidResult('1.06'), 'a real INR');
+assert.ok(!isVoidResult('*10.9'), 'a starred real value is not a placeholder');
+assert.ok(!isVoidResult('10.9*'));
 
 // Reads the reference config, not the deployed config.json — see the note in
 // test/ack-after-file.test.ts. Every site's VITROS ECiQ is a different analyzer
