@@ -51,7 +51,7 @@ console.log(`  into : ${OUT}\n`);
 // must survive the rebuild — losing it would strand the sealed secrets.
 const KEY_FILE = join(OUT, 'dist', 'app.key');
 const savedKey = existsSync(KEY_FILE) ? readFileSync(KEY_FILE) : null;
-for (const stale of ['dist', 'magic', 'package.json', 'ecosystem.config.cjs', 'README-DEPLOY.md', 'seal.mjs']) {
+for (const stale of ['dist', 'magic', 'package.json', 'ecosystem.config.cjs', 'README-DEPLOY.md', 'seal.mjs', 'seal-guard-lib.mjs', 'seal-guard.json']) {
   rmSync(join(OUT, stale), { recursive: true, force: true });
 }
 mkdirSync(join(OUT, 'dist'), { recursive: true });
@@ -205,8 +205,17 @@ for (const d of ['logs', 'spool']) mkdirSync(join(OUT, d), { recursive: true });
 
 // seal.mjs travels WITH the deployment, because sealing binds to a machine and
 // so has to be run on the machine that will run the connector — a folder built
-// here and sealed here would not open at a site.
+// here and sealed here would not open at a site. Its password-verifier library
+// travels beside it, and the seal guard (the salted hash of the seal password)
+// too, when one has been set — without the guard a site's seal is not gated.
 cpSync(join(ROOT, 'scripts', 'seal.mjs'), join(OUT, 'seal.mjs'));
+cpSync(join(ROOT, 'scripts', 'seal-guard-lib.mjs'), join(OUT, 'seal-guard-lib.mjs'));
+const guardSrc = join(ROOT, 'scripts', 'seal-guard.json');
+if (existsSync(guardSrc)) {
+  cpSync(guardSrc, join(OUT, 'seal-guard.json'));
+} else {
+  console.log('  NOTE: no scripts/seal-guard.json — set a seal password with `npm run seal:password` to gate sealing.');
+}
 
 writeFileSync(join(OUT, 'README-DEPLOY.md'), readme(pkg, bundleBytes), 'utf8');
 console.log('  [5/5] logs\\, spool\\, seal.mjs and README-DEPLOY.md ready');
@@ -218,7 +227,12 @@ console.log(`\n  ${inputs.length} source modules folded into one file.`);
 // --seal only makes sense when the build machine IS the run machine. Left off by
 // default so a folder can be built here and sealed at the site.
 if (SEAL) {
-  const { status } = spawnSync(process.execPath, [join(OUT, 'seal.mjs')], { stdio: 'inherit' });
+  // Forward a --password=… so `npm run dist:seal -- --password=…` can seal
+  // unattended; without it (and without $SEAL_PASSWORD) seal.mjs prompts, which
+  // works because stdio is inherited.
+  const pwArg = args.find((a) => a.startsWith('--password='));
+  const sealArgs = pwArg ? [join(OUT, 'seal.mjs'), pwArg] : [join(OUT, 'seal.mjs')];
+  const { status } = spawnSync(process.execPath, sealArgs, { stdio: 'inherit' });
   if (status !== 0) {
     console.error('\n  sealing FAILED — the deployment is built but NOT sealed.\n');
     process.exit(status ?? 1);
@@ -294,6 +308,15 @@ lasting config changes in the source checkout, not here. \`.env\`,
 Run ONCE on the machine that will run the connector:
 
     node seal.mjs
+
+If this product has a **seal password** set, \`seal.mjs\` asks for it first (or
+take it from \`--password=…\` / the \`SEAL_PASSWORD\` env var) and refuses to seal
+without the right one. The password is checked against \`seal-guard.json\` in
+this folder — a salted scrypt hash, not the password — so the password is never
+stored here and cannot be recovered from this PC. It is used ONLY at seal time;
+the connector still starts unattended afterwards with no password anywhere. Its
+job is to stop a copied deployment being re-sealed onto a machine that is not
+yours.
 
 It encrypts the application and the secrets with AES-256-GCM and hands the key
 to Windows DPAPI, which holds it against this machine. Afterwards:
