@@ -65,6 +65,7 @@
     "seal:guard": "node test/seal-guard.test.mjs",
     "db": "tsx test/db.test.ts",
     "retention": "tsx test/retention.test.ts",
+    "admin:logs": "tsx test/admin-logs.test.ts",
     "deploy": "node scripts/deploy.mjs",
     "config:sample": "tsx scripts/make-config-sample.ts",
     "rerun-strip": "tsx test/rerun-strip.test.ts",

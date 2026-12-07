@@ -9,6 +9,8 @@ import { ResultRoutedGateway, TATVA_LABEL, makeTatvaClient, tatvaClientOptions, 
 import { TatvaEquipmentClient } from './hmis/tatva-equipment.js';
 import { HmisAudit, type HmisAuditRow } from './hmis/audit.js';
 import { openDb, type Db } from './db/index.js';
+import { runLogSearch } from './admin/log-search.js';
+import type { LogSearchQuery, LogSearchResult } from './admin/server.js';
 import { RetentionSweeper } from './maintenance/retention.js';
 import { AnalyzerRuntime, type LaneGateways } from './session/orchestrator.js';
 import { LANES, describeLanes, type Lane } from './hmis/lanes.js';
@@ -281,6 +283,11 @@ export class Connector implements AdminBackend {
   // ---- AdminBackend ---------------------------------------------------------
   autoCertify(): AutoCertifyService {
     return this.autoCertifyService;
+  }
+
+  /** DB-backed audit search for the Logs console page — see runLogSearch. */
+  searchLogs(q: LogSearchQuery): Promise<LogSearchResult> {
+    return runLogSearch(this.db, q);
   }
 
   /** A machine reached over two channels — the IM order push and/or a

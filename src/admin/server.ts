@@ -4,7 +4,7 @@ import type { Logger } from '../logger.js';
 import type { AnalyzerStatus, ForceReport, WireLogEntry } from '../session/orchestrator.js';
 import type { SpoolEnvelope } from '../queue/spool.js';
 import type { HmisResultUpload } from '../types.js';
-import { renderDashboard } from './dashboard.js';
+import { renderDashboard, renderLogs } from './dashboard.js';
 import { renderConnectorTool } from './connector-tool.js';
 import { renderAutoCertify } from './auto-certify.js';
 import type { AutoCertifyService } from '../autocertify/service.js';
@@ -22,8 +22,30 @@ import {
   readCookie,
 } from './auth.js';
 
+/** The audit collections the Logs page can search, newest-first. */
+export const LOG_COLLECTIONS = ['hmislog', 'wirelog', 'orders', 'results', 'spool'] as const;
+export type LogCollection = (typeof LOG_COLLECTIONS)[number];
+
+export interface LogSearchQuery {
+  collection: LogCollection;
+  /** Exact barcode / sample id. Ignored for wirelog (raw frames carry none). */
+  barcode?: string;
+  /** hmislog only: hinai | genx | tatva. */
+  lane?: string;
+  limit: number;
+}
+export interface LogSearchResult {
+  collection: string;
+  rows: Record<string, unknown>[];
+  /** True when more rows matched than `limit` returned. */
+  truncated: boolean;
+}
+
 export interface AdminBackend {
   statuses(): AnalyzerStatus[];
+  /** DB-backed audit search: one collection, optional barcode/lane filter,
+   *  newest first, capped at the query's limit. */
+  searchLogs(q: LogSearchQuery): Promise<LogSearchResult>;
   wire(id: string): WireLogEntry[] | null;
   spool(id: string): { pending: SpoolEnvelope<HmisResultUpload>[]; failed: SpoolEnvelope<HmisResultUpload>[] } | null;
   retry(id: string, msgId: string): Promise<boolean>;
@@ -180,6 +202,21 @@ export class AdminServer {
 
       if (method === 'GET' && p === '/api/status') {
         return this.json(res, { analyzers: this.backend.statuses() });
+      }
+
+      if (method === 'GET' && p === '/logs') {
+        return this.html(res, renderLogs({ username: session.username, autoCertify: this.autoCertifyPage(), collections: LOG_COLLECTIONS }));
+      }
+      if (method === 'GET' && p === '/api/logs') {
+        const collection = url.searchParams.get('collection') ?? '';
+        if (!(LOG_COLLECTIONS as readonly string[]).includes(collection)) {
+          return this.json(res, { error: 'unknown collection' }, 400);
+        }
+        const barcode = url.searchParams.get('barcode')?.trim() || undefined;
+        const lane = url.searchParams.get('lane')?.trim() || undefined;
+        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
+        const result = await this.backend.searchLogs({ collection: collection as LogCollection, barcode, lane, limit });
+        return this.json(res, result);
       }
 
       if (method === 'POST' && p === '/api/password') {

@@ -10,7 +10,7 @@
 // page is one entry in NAV_ITEMS.
 // =============================================================================
 
-export type NavPage = 'dashboard' | 'auto-certify' | 'connector';
+export type NavPage = 'dashboard' | 'logs' | 'auto-certify' | 'connector';
 
 // 24x24 stroke icons, drawn in currentColor so they follow the active state.
 const ICON = {
@@ -21,6 +21,7 @@ const ICON = {
     '<path d="M12 3l2.4 1.8 3-.2.9 2.9 2.5 1.7-1 2.8 1 2.8-2.5 1.7-.9 2.9-3-.2L12 21l-2.4-1.8-3 .2-.9-2.9-2.5-1.7 1-2.8-1-2.8 2.5-1.7.9-2.9 3 .2z"/><path d="M8.5 12l2.3 2.3 4.7-4.6"/>',
   connector:
     '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-12 0z"/><path d="M12 17v5"/>',
+  logs: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L21 2M16 7l3 3M18.5 4.5l2 2"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/>',
 } as const;
@@ -31,6 +32,7 @@ function icon(name: keyof typeof ICON): string {
 
 const NAV_ITEMS: { page: NavPage; href: string; label: string; icon: keyof typeof ICON; hint: string }[] = [
   { page: 'dashboard', href: '/', label: 'Dashboard', icon: 'dashboard', hint: 'Analyzers, queues and wire logs' },
+  { page: 'logs', href: '/logs', label: 'Logs', icon: 'logs', hint: 'Search the audit trail by barcode' },
   { page: 'auto-certify', href: '/auto-certify', label: 'Auto Certify', icon: 'certify', hint: 'Certify interfaced results in HIS' },
   { page: 'connector', href: '/connector', label: 'Connector Tool', icon: 'connector', hint: 'Identify and connect a new machine' },
 ];

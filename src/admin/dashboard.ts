@@ -1024,3 +1024,111 @@ setInterval(refresh, 5000);
 </body>
 </html>`;
 }
+
+// =============================================================================
+// Logs — DB-backed audit search.
+//
+// Before V2 the evidence trail lived in flat log files and the only way to
+// trace a barcode was to grep them on the PC. Now every transaction is a row in
+// the embedded database, so the console can search it directly: pick a
+// collection, type a barcode, newest first. One small page over /api/logs.
+// =============================================================================
+export interface LogsOptions {
+  username: string;
+  autoCertify: boolean;
+  collections: readonly string[];
+}
+
+const LOGS_CSS = `
+.logs-form { display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end; margin-bottom:22px; }
+.logs-form .field { display:flex; flex-direction:column; gap:6px; }
+.logs-form label { font:700 12px/1 var(--font); color:var(--mut); text-transform:uppercase; letter-spacing:.4px; }
+.logs-form select, .logs-form input { height:40px; padding:0 12px; border:1px solid var(--line); border-radius:9px; font:600 14px var(--font); background:#fff; color:var(--body); }
+.logs-form input { min-width:220px; }
+.logs-meta { color:var(--mut); font:600 13px var(--font); margin:4px 0 14px; }
+table.logs { width:100%; border-collapse:collapse; font:500 13px var(--font); }
+table.logs th, table.logs td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
+table.logs th { font-weight:800; color:var(--mut); text-transform:uppercase; font-size:11px; letter-spacing:.5px; }
+table.logs td.time { white-space:nowrap; color:var(--teal-700); font-variant-numeric:tabular-nums; }
+table.logs td.bc { font-weight:700; }
+table.logs details pre { margin:8px 0 0; padding:12px; background:#fbfbfc; border:1px solid var(--line); border-radius:8px; overflow:auto; max-height:320px; font:500 12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+table.logs summary { cursor:pointer; color:var(--teal-700); font-weight:700; }
+.logs-empty { color:var(--mut); padding:30px 0; }
+`;
+
+export function renderLogs(o: LogsOptions): string {
+  const initial = esc((o.username[0] ?? 'A').toUpperCase());
+  const options = o.collections.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Logs &middot; Lab Connector</title>
+${FONT_LINK}
+<style>${BASE_CSS}${SHELL_CSS}${LOGS_CSS}</style>
+</head>
+<body>
+${renderSidebar('logs', { autoCertify: o.autoCertify })}
+<div class="brandbar"></div>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <img class="logo" src="/assets/zydus-logo.svg" alt="Zydus Hospitals" />
+      <span class="divider"></span>
+      <div><div class="sub">HMIS Interface</div><h1>Logs</h1></div>
+    </div>
+    <div class="spacer"></div>
+    <div class="tools"><span class="who"><span class="avatar">${initial}</span>${esc(o.username)}</span></div>
+  </div>
+</header>
+<main>
+  <form class="logs-form" id="f" onsubmit="return false;">
+    <div class="field"><label for="collection">Collection</label><select id="collection">${options}</select></div>
+    <div class="field"><label for="barcode">Barcode / sample id</label><input id="barcode" placeholder="e.g. PL2609240006" autocomplete="off" /></div>
+    <div class="field" id="laneField"><label for="lane">Lane</label><select id="lane"><option value="">any</option><option>hinai</option><option>genx</option><option>tatva</option></select></div>
+    <div class="field"><label for="limit">Max rows</label><input id="limit" type="number" value="100" min="1" max="500" style="min-width:90px" /></div>
+    <div class="field"><label>&nbsp;</label><button class="btn btn-primary" id="go" type="submit">Search</button></div>
+  </form>
+  <div class="logs-meta" id="meta"></div>
+  <div id="results"></div>
+</main>
+<footer class="pagefoot">Zydus Hospitals &middot; HMIS Lab Connector &middot; local console</footer>
+<script>
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+var TIME={hmislog:'ts',wirelog:'at',orders:'updatedAt',results:'receivedAt',spool:'createdAt'};
+var $=function(id){return document.getElementById(id);};
+function barcodeOf(r){ if(r.sampleId!=null) return Array.isArray(r.sampleId)?r.sampleId.join(', '):r.sampleId; if(r.barcode!=null) return r.barcode; if(r.payload&&r.payload.barcode!=null) return r.payload.barcode; return ''; }
+function laneVisible(){ $('laneField').style.display = $('collection').value==='hmislog' ? '' : 'none'; }
+function render(res){
+  var rows=res.rows||[]; var t=TIME[res.collection]||'';
+  $('meta').textContent = rows.length + (res.truncated?'+ (showing the newest '+rows.length+')':'') + ' row' + (rows.length===1?'':'s') + ' in ' + res.collection;
+  if(!rows.length){ $('results').innerHTML='<div class="logs-empty">Nothing matched.</div>'; return; }
+  var body=rows.map(function(r){
+    var when = t && r[t] ? r[t] : '';
+    return '<tr><td class="time">'+esc(when)+'</td><td class="bc">'+esc(barcodeOf(r))+'</td>'+
+      '<td><details><summary>view</summary><pre>'+esc(JSON.stringify(r,null,2))+'</pre></details></td></tr>';
+  }).join('');
+  $('results').innerHTML='<table class="logs"><thead><tr><th>Time</th><th>Barcode</th><th>Record</th></tr></thead><tbody>'+body+'</tbody></table>';
+}
+function search(){
+  var c=$('collection').value, q=new URLSearchParams({collection:c,limit:$('limit').value});
+  if($('barcode').value.trim()) q.set('barcode',$('barcode').value.trim());
+  if(c==='hmislog'&&$('lane').value) q.set('lane',$('lane').value);
+  $('meta').textContent='Searching…';
+  fetch('/api/logs?'+q.toString()).then(function(r){return r.json();}).then(function(res){
+    if(res.error){ $('meta').textContent='Error: '+res.error; $('results').innerHTML=''; return; }
+    render(res);
+  }).catch(function(e){ $('meta').textContent='Request failed: '+e; });
+}
+$('collection').addEventListener('change',laneVisible);
+$('go').addEventListener('click',search);
+$('f').addEventListener('submit',function(e){e.preventDefault();search();});
+$('barcode').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();search();}});
+laneVisible(); search();
+</script>
+<script>${SHELL_JS}</script>
+</body>
+</html>`;
+}
