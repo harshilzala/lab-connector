@@ -52,6 +52,9 @@ export interface HmisClientOptions {
   pendingPath: string;
   acknowledgePath: string;
   resultsPath: string;
+  /** `uniqueIdentifier` on each posted result row — see hmis.uniqueIdentifier
+   *  in src/config.ts. Default "identifier". */
+  uniqueIdentifier?: 'identifier' | 'labResultId_parameterId';
   timeoutMs: number;
   tlsRejectUnauthorized: boolean;
   /** Site-wide `siteId` for the pending call (config `hmis.siteId`), used
@@ -285,6 +288,11 @@ export class HmisClient implements HmisGateway {
    */
   async postResults(rows: LisInboundResultRow[], eqCode?: string): Promise<HmisResultUploadResponse> {
     if (rows.length === 0) return { status: 'success', message: 'nothing to send', successData: [], filed: 0 };
+    if (this.opts.uniqueIdentifier === 'labResultId_parameterId') {
+      rows = rows.map((r) =>
+        r.labResultId != null && r.parameterId != null ? { ...r, uniqueIdentifier: `${r.labResultId}_${r.parameterId}` } : r,
+      );
+    }
 
     const path = this.opts.resultsPath;
     const startedAt = Date.now();

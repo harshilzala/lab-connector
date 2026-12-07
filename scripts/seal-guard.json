@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "salt": "74c207650ccd06361e65f0cc1bba6f82",
+  "hash": "ec96c09d091879c1dddc479d2c3c0bb11860434dad912410e5a268f2ce4d6ad1",
+  "params": {
+    "N": 32768,
+    "r": 8,
+    "p": 1,
+    "keylen": 32
+  },
+  "createdAt": "2026-12-07T12:04:57.383Z"
+}

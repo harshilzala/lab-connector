@@ -1,4 +1,5 @@
-import { mkdirSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { renameSyncRetry } from '../queue/fs-retry.js';
 import { basename, join } from 'node:path';
 import type { Logger } from '../logger.js';
 import type { HmisResultUpload } from '../types.js';
@@ -876,7 +877,7 @@ export class ResultStore {
     this.unsavedAttempts.delete(path);
     try {
       mkdirSync(dir, { recursive: true });
-      renameSync(path, dst);
+      renameSyncRetry(path, dst);
     } catch {
       // Could not move it — still worth the warning; the next pass retries.
     }

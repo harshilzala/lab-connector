@@ -1,9 +1,9 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Logger } from '../logger.js';
 import type { AnalyzerConfig } from '../config.js';
 import type { HmisGateway } from '../hmis/client.js';
 import { LANES, laneLabel, type HmisMode, type Lane } from '../hmis/lanes.js';
-import type { HmisResultUpload, HostQuery, MirthAcknowledgeItem, OrderDownload, ParsedMessage, PendingOrders } from '../types.js';
+import type { HmisResultUpload, HostQuery, MirthAcknowledgeItem, OrderDownload, ParsedMessage, PatientDemographics, PendingOrders } from '../types.js';
 import type { ProtocolLink, WireEvent } from '../codec/types.js';
 import { createTransport } from '../transport/index.js';
 import type { Transport } from '../transport/types.js';
@@ -38,6 +38,8 @@ import { encodeTestCode } from '../codec/kermit/vitros250.js';
 import { OrderStore, ORDER_RETENTION_DAYS, codeKey, type StoredOrder } from '../orders/store.js';
 import { ParameterCatalogue } from '../orders/parameters.js';
 import { WireAudit } from './wire-audit.js';
+import { PatientHistory, type HistoryPatient } from './patient-history.js';
+import { DailyLogFile } from '../maintenance/daily-log.js';
 
 /** How often the order store drops entries past ORDER_RETENTION_DAYS. */
 const ORDER_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -375,6 +377,12 @@ export class AnalyzerRuntime {
    *  `fillMissingOrderRows` on takes effect immediately instead of after a
    *  warm-up; only READ when that flag is set. */
   private readonly parameters: ParameterCatalogue;
+  /** history.enabled (BC-6000): the patient-history MySQL copy — see
+   *  ./patient-history.ts. Null when off. */
+  private readonly history: PatientHistory | null;
+  /** logs/history-<id>-<date>.log: one JSON line per host query with the
+   *  patient's previous runs. Null without history or a wire log path. */
+  private readonly historyLog: DailyLogFile | null;
   /** filing.mode "staged": the per-sample result store and its filing pass.
    *  Null on a "queue" analyzer, which delivers through the spool instead. */
   private readonly staged: ResultStore | null;
@@ -474,6 +482,8 @@ export class AnalyzerRuntime {
     this.orders.migrateLanes(this.lanes, this.log);
     this.parameters = new ParameterCatalogue(ParameterCatalogue.fileFor(join(spoolRoot, cfg.id)), this.log);
     this.wireAudit = wireLogFile ? new WireAudit(wireLogFile, this.log) : null;
+    this.history = cfg.history?.enabled ? new PatientHistory(cfg.history, this.log.child({ part: 'history' })) : null;
+    this.historyLog = this.history && wireLogFile ? new DailyLogFile(join(dirname(wireLogFile), `history-${cfg.id}.log`), this.log) : null;
     // Start the console's Wire log from what is already on disk, so a restart
     // does not blank it while the analyzer's last exchanges are still relevant.
     if (this.wireAudit) this.wireLog.push(...this.wireAudit.recent(200));
@@ -546,7 +556,14 @@ export class AnalyzerRuntime {
     // it an immediate attempt rather than waiting out the backoff.
     this.transport.on('connect', () => this.resumeDownloads('the analyzer link reconnected'));
 
-    this.link.on('message', (m: ParsedMessage) => void this.onMessage(m));
+    this.link.on('message', (m: ParsedMessage) => {
+      const stored = this.onMessage(m);
+      // File-based links (NEO Iris) archive the source only once it is stored.
+      if (m.onStored) {
+        const onStored = m.onStored;
+        stored.then(onStored, (e: Error) => this.log.error({ err: e.message }, 'message not stored — source left in place for a retry'));
+      }
+    });
     this.link.on('wire', (w: WireEvent) => this.recordWire(w));
     this.link.on('error', (e: Error) => this.log.error({ err: e.message }, 'protocol link error'));
 
@@ -674,6 +691,7 @@ export class AnalyzerRuntime {
     // A staged analyzer files from its result store (see startStaged); a
     // queued one delivers spooled items in order — a throw here keeps the
     // item queued.
+    this.history?.start();
     if (this.staged && this.filer) {
       this.startStaged(this.staged, this.filer);
     } else this.spool.start(async (payload) => {
@@ -842,6 +860,7 @@ export class AnalyzerRuntime {
     this.spool.stop();
     await this.link.stop();
     await this.resultLink?.stop();
+    await this.history?.stop();
   }
 
   status(): AnalyzerStatus {
@@ -1103,6 +1122,7 @@ export class AnalyzerRuntime {
                   // as waiting to be programmed. Leaving it off is what put the
                   // derived values into the VITROS 250's sample program.
                   const { order, newCodes } = this.orders.upsert(pending.sampleId, pending, 'poll', { neverDownload, sameAssay: this.foldAssays() });
+                  void this.history?.recordPatient(pending.sampleId, pending.patient);
                   if (collected) {
                     // The LAST upsert of a tube sees every lane's rows, so its
                     // newCodes are the union still to be sent.
@@ -1787,6 +1807,7 @@ export class AnalyzerRuntime {
         this.cfg.excludeParameterIds,
         this.cfg.testValueMap,
         this.cfg.testCodeDecimals,
+        this.cfg.fixedParameters,
       );
 
     const joined = join(orderRows);
@@ -1901,6 +1922,10 @@ export class AnalyzerRuntime {
     // 2) Results → durable upload.
     if (msg.results.length > 0) {
       msg = this.normalizeSampleIds(msg);
+      if (this.history) {
+        // QC runs have no patient; keep them out of the history.
+        void this.history.recordResults(msg.results.filter((r) => r.sampleId && !isQcSample(normalizeBarcode(r.sampleId), this.cfg.qc)));
+      }
       if (opts.resultChannel) {
         this.resultStats.messages++;
         this.resultStats.values += msg.results.length;
@@ -2271,6 +2296,7 @@ export class AnalyzerRuntime {
       // Remember the rows: the result comes back in a LATER message and needs
       // their labResultId to be filable.
       if (pending.ackItems.length) this.orders.upsert(lookup, pending, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
+      if (pending.found) void this.history?.recordPatient(lookup, pending.patient);
 
       // HMIS drops a sample's rows from the pending list and offers them
       // again later. LB2609180027, 2026-09-17: 21 rows on the 18:42Z poll,
@@ -2308,8 +2334,18 @@ export class AnalyzerRuntime {
       }
 
       if (!source) {
-        this.log.info({ barcode, lookup }, 'no pending orders — sending empty download');
-        await this.link.sendOrders([]); // header + terminator = "no work"
+        // Patient history: a tube HMIS has no order for still gets the
+        // patient's demographics when an earlier poll/query (or the retired
+        // middleware) knew them.
+        const known = this.cfg.sendDemographics ? await this.history?.findPatient(lookup) : null;
+        if (known) {
+          await this.link.sendOrders([{ sampleId: barcode, testCodes: [], patient: known, queryReply: true, specimenIdField: query.specimenIdField }]);
+          this.log.info({ barcode, lookup, from: `history (${known.source})` }, 'no pending orders — patient sent from the patient history');
+        } else {
+          this.log.info({ barcode, lookup }, 'no pending orders — sending empty download');
+          await this.link.sendOrders([]); // header + terminator = "no work"
+        }
+        this.logHistoryQuery(barcode, lookup, known ?? null, known ? `history (${known.source})` : 'none');
         return;
       }
 
@@ -2317,17 +2353,24 @@ export class AnalyzerRuntime {
       // ordered it and however each spells it.
       if (this.both) source = { ...source, testCodes: this.oneRunPerAssay(source.testCodes) };
 
+      let patient: PatientDemographics | null = this.cfg.sendDemographics ? (source.patient ?? null) : null;
+      let patientFrom = patient ? (pending.found ? 'hmis' : 'order store') : 'none';
+      if (this.cfg.sendDemographics && !patient && this.history) {
+        const known = await this.history.findPatient(lookup);
+        if (known) [patient, patientFrom] = [known, `history (${known.source})`];
+      }
       const order: OrderDownload = {
         // Reply with the barcode the analyzer sent so it matches its own sample.
         sampleId: barcode,
         testCodes: this.downloadCodes(source.testCodes),
         priority: source.priority,
-        patient: this.cfg.sendDemographics ? source.patient : null,
+        patient,
         specimenType: source.specimenType,
         queryReply: true,
         specimenIdField: query.specimenIdField,
       };
       await this.link.sendOrders([order]);
+      this.logHistoryQuery(barcode, lookup, patient, patientFrom);
       // A query answer is a full download, so the poller need not repeat it.
       this.orders.markDownloaded(lookup, source.testCodes);
       this.log.info(
@@ -2342,6 +2385,34 @@ export class AnalyzerRuntime {
     } catch (err) {
       this.log.error({ barcode, err: err instanceof Error ? err.message : String(err) }, 'host-query failed');
     }
+  }
+
+  /** Patient history: one JSON line per answered host query with the
+   *  patient's two previous runs, in logs/history-<id>-<date>.log. Runs in
+   *  the background — the reply has already gone. */
+  private logHistoryQuery(barcode: string, lookup: string, patient: PatientDemographics | HistoryPatient | null, patientFrom: string): void {
+    const history = this.history;
+    const file = this.historyLog;
+    if (!history || !file) return;
+    (async () => {
+      const runs = patient?.patientId ? await history.previousRuns(patient.patientId, lookup, 2) : [];
+      file.append(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          barcode,
+          uhid: patient?.patientId ?? null,
+          patientFrom,
+          sex: patient?.sex ?? null,
+          birthDate: patient?.birthDate ?? null,
+          previousRuns: runs.map((r) => ({
+            sampleId: r.sampleId,
+            runAt: r.runAt.toISOString(),
+            source: r.source,
+            values: Object.fromEntries(r.values.map((v) => [v.testCode, v.flag ? `${v.value} ${v.flag}` : v.value])),
+          })),
+        }),
+      );
+    })().catch((err) => this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'history query log failed'));
   }
 
   /** Load and normalise the pending rows for one barcode, under every code
@@ -2466,16 +2537,23 @@ export class AnalyzerRuntime {
     const keep = this.interfacedIdentifiers;
     if (!keep || pending.ackItems.length === 0) return pending;
     const ok = (id: string) => keep.has(id.trim().toLowerCase());
-    const ackItems = pending.ackItems.filter((r) => ok(r.identifier));
-    if (ackItems.length === pending.ackItems.length) return pending;
+    // A fixedParameters row (the CA-600's MNPT) has no identifier, so the
+    // allow-list could never keep it — yet it must be kept to be filled. It
+    // does not on its own make a tube "found" for this analyzer.
+    const fixedIds = (this.cfg.fixedParameters ?? []).map((f) => f.parameterId);
+    const isFixed = (r: { identifier: string; parameterId?: number | string | null }) =>
+      !r.identifier && fixedIds.includes(Number(r.parameterId));
+    const ackItems = pending.ackItems.filter((r) => ok(r.identifier) || isFixed(r));
+    const real = ackItems.filter((r) => !isFixed(r)).length;
+    if (ackItems.length === pending.ackItems.length) return real > 0 ? pending : { ...pending, found: false };
 
-    const dropped = pending.ackItems.filter((r) => !ok(r.identifier)).map((r) => r.identifier);
+    const dropped = pending.ackItems.filter((r) => !ok(r.identifier) && !isFixed(r)).map((r) => r.identifier);
     this.log.debug(
       { barcode: pending.sampleId, dropped, kept: ackItems.map((r) => r.identifier) },
       'pending rows for parameters outside allowTestCodes ignored — not stored, not waited for, not acknowledged',
     );
     const testCodes = pending.testCodes.filter(ok);
-    return { ...pending, ackItems, testCodes, found: ackItems.length > 0 };
+    return { ...pending, ackItems, testCodes, found: real > 0 };
   }
 
   /**
@@ -2545,5 +2623,9 @@ export class AnalyzerRuntime {
 
 function describeTransport(cfg: AnalyzerConfig): string {
   const t = cfg.transport;
-  return t.type === 'tcp' ? `tcp://${t.host}:${t.port} (${t.mode})` : `serial://${t.path}@${t.baudRate}`;
+  return t.type === 'folder'
+    ? `folder://${t.path}`
+    : t.type === 'tcp'
+      ? `tcp://${t.host}:${t.port} (${t.mode})`
+      : `serial://${t.path}@${t.baudRate}`;
 }

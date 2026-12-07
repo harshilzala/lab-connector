@@ -550,7 +550,10 @@ export class Hl7Link extends EventEmitter implements ProtocolLink {
   private async sendMindrayReply(ctx: QueryContext, order: OrderDownload | null): Promise<void> {
     const f = ctx.encoding.field;
     const cc = ctx.encoding.component;
-    const testMode = order ? mindrayTestMode(order.testCodes) : this.opts.mindrayNoOrderTestMode === undefined ? 'CBC+DIFF' : this.opts.mindrayNoOrderTestMode;
+    // An order with no test codes is a patient-only reply (patient history:
+    // HMIS has no order, the patient is known) — it runs like a no-order tube.
+    const noOrderMode = this.opts.mindrayNoOrderTestMode === undefined ? 'CBC+DIFF' : this.opts.mindrayNoOrderTestMode;
+    const testMode = order && order.testCodes.length ? mindrayTestMode(order.testCodes) : noOrderMode;
     const charset = this.opts.charset ?? ctx.charset ?? '';
     const msh = [
       'MSH',

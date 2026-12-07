@@ -1,0 +1,324 @@
+{
+  // ===========================================================================
+  // Zydus Vadodara — HMIS site 5866265
+  //
+  // Built from the legacy middleware at D:\API Integration (Devices + Services).
+  // HMIS raises this site's orders under two equipment codes only:
+  //   EC011  (equipmentId 17754021)  CBC — BC-6000; also ABO/RH (NEO Iris)
+  //   ECV004 (equipmentId 57515197)  arterial blood gas — ABL9 (from 2026-11-13)
+  //   ECV006 (equipmentId 57516098)  chemistry, immuno, urine, coagulation —
+  //                                  both VITROS 5600s, CLINITEK, CA-600, Stago
+  // The connector allows one machine per code, so the ECV006 machines are
+  // parked at the bottom until HMIS gives each its own code.
+  // ===========================================================================
+
+  "logLevel": "info",
+  "spoolDir": "./spool",
+
+  // Zydus barcodes: ZV2611020452. A trailing rerun mark is trimmed
+  // ("ZV2611020452R", "ZV2611020452/R", "ZV2611020452------"), but never a
+  // trailing DIGIT: a mistyped "ZV26102800256" must not become ZV2610280025,
+  // another patient's tube — it is left as typed and waits for a person.
+  "sampleIdFormat": "[A-Z]{2}[0-9]{10}(?![0-9])",
+
+  "retention": {
+    "days": 7,
+    "logDays": 30,
+    "sweepIntervalHours": 6,
+    "logDir": "./logs",
+    "includeSpoolPending": true
+  },
+
+  // Two HMIS lanes, both configured. Only HINAI is in use.
+  // To run both: "mode": "both" and fill in the genx block.
+  "hmis": {
+    "mode": "single",
+    "use": "hinai",
+    "patientCheck": true,
+
+    "hinai": {
+      "baseUrl": "https://hims.zhhrpl.in/live/portal",
+      "siteIds": ["5866265"],
+      "pendingPath": "/mirth/pending",
+      "acknowledgePath": "/mirth/acknowledge",
+      "resultsPath": "/mirth/labresult",
+      // The legacy Results service posted uniqueIdentifier = <labResultId>_<parameterId>.
+      "uniqueIdentifier": "labResultId_parameterId",
+      "timeoutMs": 15000,
+      "tlsRejectUnauthorized": true,
+      "auditLog": "./logs/hmis.log",
+      "auditMaxBytes": 10485760
+    },
+
+    "genx": {
+      "baseUrl": "",
+      "clientId": "",        // or env GENX_CLIENT_ID
+      "clientSecret": "",    // or env GENX_CLIENT_SECRET
+      "apiKey": "",          // PROD only; or env GENX_API_KEY
+      "barcodeField": "sampleNumber",
+      "serviceTests": {},
+      "equipmentServices": {},
+      "auditLog": "./logs/hmis-genx.log"
+    }
+  },
+
+  "admin": {
+    "host": "127.0.0.1",
+    "port": 7071,
+    "authFile": "./admin-auth.json"
+  },
+
+  // Empty = the console's Force button is hidden.
+  "Force_Hmis": {
+    "password": ""
+  },
+
+  "autoCertify": {
+    "enabled": false
+  },
+
+  "analyzers": [
+    {
+      // Mindray BC-6000 (legacy MachineID 524). The analyzer dials this PC.
+      "id": "bc6000",
+      "profile": "mindray-bc6000",
+      "equipmentCode": "ECV009",
+      "sharedEquipmentCode": true,
+      "equipmentId": 17754021,
+      "machineId": 524,
+      "transport": { "type": "tcp", "mode": "server", "host": "0.0.0.0", "port": 3030 },
+      // LabXpert asks for the patient as each tube is scanned (ORM^O01, ORC|RF).
+      // Answered with ORR^O02 carrying the HMIS demographics — UHID, name, sex,
+      // age — the way the legacy BC6000 middleware did.
+      "hostQuery": true,
+      "sendDemographics": true,
+      // Patient history in the local MySQL (database bc6000_history, created by
+      // scripts/bc6000-history-setup.sql): demographics + CBC runs per tube,
+      // copied from the retired middleware's tables (read only) and kept
+      // current by this connector. Each query is logged with the patient's
+      // last two runs to logs/history-bc6000-YYYY-MM-DD.log.
+      // Set the password chosen in the setup script, then enabled: true.
+      "history": {
+        "enabled": true,
+        "user": "lab_connector",
+        "password": "zydus@123",
+        "database": "bc6000_history",
+        "legacy": { "database": "lab_integration_prod", "equipmentId": 524, "equipmentCode": "EC011", "syncIntervalMs": 300000 }
+      },
+      // The CBC rows HMIS lists under EC011, as the instrument names them.
+      "allowTestCodes": [
+        "WBC",
+        "NEU#", "LYM#", "EOS#",
+        "NEU%", "LYM%", "MON%", "EOS%", "BAS%", "IMG%", "NRBC%",
+        "RBC", "HGB", "HCT", "MCV", "MCH", "MCHC", "RDW-CV",
+        "PLT", "MPV"
+      ],
+      "testCodeAliases": { "RDW-CV": "RDWC" },
+      // Instrument sends 10^3/uL; HMIS holds per uL (legacy filed WBC 23010, PLT 151000).
+      "testCodeScale": { "WBC": 1000, "NEU#": 1000, "LYM#": 1000, "EOS#": 1000, "PLT": 1000 },
+      // HMIS "DIFFERENTIAL WBC COUNT" percentages (Neutrophils, Lymphocytes, Monocytes,
+      // Eosinophils, Basophils) are reported as whole numbers.
+      // Rounds half DOWN (lab rule, 2026-11-26): 55.5 -> 55, 55.6 -> 56.
+      "testCodeDecimals": { "NEU%": 0, "LYM%": 0, "MON%": 0, "EOS%": 0, "BAS%": 0 }
+    },
+    {
+      // Radiometer ABL9 blood gas (new). The analyzer dials this PC
+      // (10.14.100.23) on 3040 — set that as its host on the ABL9.
+      // Same block as the Cancer site's ABL9 (config.cancer.example.json):
+      // protocol "abl9" (SOH…EOT envelopes, one ACK byte each — NOT "astm"),
+      // results only, barcode on the P record.
+      // HMIS moved the ABG service (BIO0000265, Arterial Blood Gas) from EC011
+      // to its own equipment ECV004 on 2026-11-13 (equipmentId 57515197,
+      // HMIS ip/port 10.11.100.59:4016). Identifiers are the ABL9's own names
+      // (pH, pCO2, ... T). T and FIO2 are never sent by the ABL9 as results.
+      // allowTestCodes keeps it to blood-gas rows only.
+      "id": "abl9",
+      "equipmentCode": "ECV004",
+      "equipmentId": 57515197,
+      "protocol": "abl9",
+      "transport": { "type": "tcp", "mode": "server", "host": "0.0.0.0", "port": 3040 },
+      "ipAddress": "10.11.100.59",
+      "portNo": "4016",
+      "sendDemographics": false,
+      "hostQuery": false,
+      "orderPoll": { "enabled": true, "download": false },
+      "filing": { "mode": "staged" },
+      "qc": {
+        "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$", "ABG QC", "ABGQC", "ABG-QC", "ABG_QC"],
+        "sampleIdRegex": "(^|[^A-Za-z])[Qq][Cc]([^A-Za-z]|$)"
+      },
+      // Calculated indices HMIS has no parameter for (see the Cancer block).
+      "ignoreTestCodes": ["SBE", "SBC", "tO2", "Ca(7.4)", "Anion gap (K+)", "cH+", "cBase(B,ox)", "cBase(Ecf,ox)"],
+      // The Cancer site's HMIS ABG/VBG parameter set. Check it against this
+      // site's HMIS mapping once the machine is registered.
+      "allowTestCodes": [
+        "pH", "pCO2", "pO2", "sO2", "tCO2(B)", "tCO2(P)", "HCO3-", "ABE", "Anion gap",
+        "Na+", "K+", "Cl-", "Ca++", "Hct", "tHb", "Lac", "FIO2", "T"
+      ],
+      "abl9": { "ack": true, "maxBufferBytes": 262144 },
+      "astm": { "senderId": "HMIS-LIS", "receiverId": "ABL9", "dialect": "atellica", "sampleIdFrom": "patient" }
+    },
+    {
+      // Lifotronic H100 HbA1c. Lifotronic block format (ASTM switched off on
+      // the analyzer) — same as the GH900 Plus. The analyzer (10.14.100.71)
+      // dials this PC (10.14.100.23) on 8182.
+      // HMIS code ECV008 (equipmentId 233873340), service 68 HbA1c:
+      //   parameter 1312 HbA1c %  — identifier "359" (the VITROS code)
+      //   parameter 1313 eAG      — no identifier yet, so not filed
+      //   parameter 10184 Note    — not the machine's
+      // Until HMIS sets 1312 to "HBA1C" (and 1313 to "EAG-MGDL"), the alias
+      // files the H100's HBA1C into the "359" row. It is only used when no row
+      // is named HBA1C, so it is harmless once HMIS is corrected.
+      "id": "h100",
+      "profile": "lifotronic-gh900plus",
+      "equipmentCode": "ECV008",
+      "equipmentId": 233873340,
+      "transport": { "port": 8182 },
+      "orderPoll": { "enabled": true, "download": false },
+      "allowTestCodes": ["HBA1C", "EAG-MGDL"],
+      "testCodeAliases": { "HBA1C": "359" }
+    },
+
+    // -------------------------------------------------------------------------
+    // PARKED: these all share ECV006. Give each its own HMIS equipment code,
+    // put it in "equipmentCode", and move the block up into the list.
+    // The serial ports are the Moxa NPort Real COM ports the legacy apps use;
+    // stop the legacy Middleware.exe for a machine before starting it here.
+    // -------------------------------------------------------------------------
+
+    {
+      //Ortho VITROS 5600 #1 (MachineId 503), NPort 10.14.16.51.
+      "id": "vitros-5600",
+      "equipmentCode": "ECV006",
+      "sharedEquipmentCode": true,
+      "equipmentId": 57516098,
+      "machineId": 503,
+      "protocol": "astm",
+      "transport": { "type": "serial", "path": "COM3", "baudRate": 9600 },
+      "hostQuery": true,
+      "sendDemographics": false,
+      "orderPoll": { "enabled": true, "download": false },
+      "filing": { "mode": "staged" },
+      "qc": { "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$"] },
+      // 950/951/952: the 5600's own sample-quality readings — never ordered, never filed.
+      "ignoreTestCodes": ["950", "951", "952"],
+      // hsCRP: HMIS lists it under ECV006 as "991", but this 5600 runs hsCRP
+      // as assay 543 (mg/L) — the legacy Middleware ordered 543 (ZV2610290311,
+      // 2026-10-29). Order 543 for a 991 row; file a returned 543 into it.
+      // Drop both once HMIS sets the hsCRP identifier to 543.
+      "downloadCodeAliases": { "991": "543" },
+      "testCodeAliases": { "543": "991" },
+      // The legacy Middleware.exe download, byte for byte (header sender, fluid code per specimen).
+      "astm": { "senderId": "qnxa224", "receiverId": "", "dialect": "vitros-5600" }
+    },
+
+    {
+     // Ortho VITROS 5600 #2 (MachineId 102), NPort 10.14.16.54.
+      "id": "vitros-4600",
+      "equipmentCode": "ECV006",
+      "sharedEquipmentCode": true,
+      "equipmentId": 57516098,
+      "machineId": 102,
+      "protocol": "astm",
+      "transport": { "type": "serial", "path": "COM4", "baudRate": 9600 },
+      "hostQuery": true,
+      "sendDemographics": false,
+      // 991 is HMIS's hsCRP, but on THIS analyzer assay 991 is a different test
+      // reported in U/mL (legacy log, 2026-10-15). Never program it here, and
+      // never file a 991 from here into the hsCRP row. hsCRP runs on vitros-5600.
+      "orderPoll": { "enabled": true, "download": false, "excludeTestCodes": ["991"] },
+      "filing": { "mode": "staged" },
+      "qc": { "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$"] },
+      // 950/951/952: the 5600's own sample-quality readings — never ordered, never filed.
+      "ignoreTestCodes": ["950", "951", "952", "991"],
+      // The legacy Middleware.exe download, byte for byte (header sender, fluid code per specimen).
+      "astm": { "senderId": "qnxa224", "receiverId": "", "dialect": "vitros-5600" }
+    },
+
+    {
+    //  Sysmex CA-600 coagulation (MachineId 107), NPort 10.14.16.88.
+      "id": "ca600",
+      // Its own HMIS code since 2026-11-03 (equipmentId 234035180, 10.14.16.88:4002).
+      // Orders come from ECV009 ONLY — no longer from the shared ECV006.
+      "equipmentCode": "ECV009",
+      "equipmentId": 234035180,
+      "machineId": 107,
+      "protocol": "astm",
+      "transport": { "type": "serial", "path": "COM5", "baudRate": 9600 },
+      "hostQuery": true,
+      "orderPoll": { "enabled": true, "download": false },
+      "filing": { "mode": "staged" },
+      "qc": { "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$"] },
+      // HMIS ECV009 carries the CA-600's own result codes (updated 2026-11-03):
+      // 041 PT sec (286/34), 044 INR (286/35), 051 APTT sec (252/9504),
+      // 062 fibrinogen mg/dL (265). 061 (fibrinogen seconds) is not reported;
+      // MNPT and the unlabelled APTT rows are not the machine's.
+      "allowTestCodes": ["041", "044", "051", "062"],
+      // MNPT (PT row 4342, no identifier) is never sent by the analyzer: it is
+      // filed with every PT result as this fixed value. 10.6 s = the CA-600's
+      // own MNPT — all 398 PT/INR pairs 2026-11-02..17 fit INR = (PT/10.6)^1.07.
+      // CHANGE IT when the lab sets a new MNPT on the analyzer (new reagent lot).
+      "fixedParameters": [{ "parameterId": 4342, "value": "10.6", "withCode": "041" }],
+      // Barcode is the 3rd component of O-4 / Q-3 — see dialects.ts sysmex-ca.
+      "astm": { "dialect": "sysmex-ca" }
+    },
+
+    {
+      //Siemens CLINITEK Status+ urine strips (MachineId 502), NPort 10.14.16.86.
+      //Results only — the instrument takes no orders.
+      "id": "clinitek-status",
+      "equipmentCode": "ECV006",
+      "sharedEquipmentCode": true,
+      "equipmentId": 57516098,
+      "machineId": 502,
+      // CLINITEK Status+: one comma-separated line per strip (not the Advantus's ASTM).
+      "protocol": "clinitek-status",
+      "transport": { "type": "serial", "path": "COM1", "baudRate": 9600 },
+      "hostQuery": false,
+      "orderPoll": { "enabled": true, "download": false },
+      "filing": { "mode": "staged" },
+      // Strips read longer ago than this (a memory resend) are not filed.
+      "clinitekStatus": { "maxAgeHours": 48 },
+      // The Urine Routine rows HMIS lists for ECV006; LEU, colour and clarity have none.
+      "allowTestCodes": ["GLU", "BIL", "KET", "SG", "BLO", "pH", "PRO", "URO", "NIT"],
+      // L1 / L2 and 98041 / 98042 are the controls run on this machine.
+      "qc": { "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$"], "sampleIdRegex": "^(L[0-9]|9804[0-9])$" }
+    },
+
+    // {
+    //  // Stago Satellite coagulation (MachineID 501). The analyzer dials this PC.
+    //   "id": "stago-satellite",
+    //   "equipmentCode": "ECV006",
+    //   "sharedEquipmentCode": true,
+    //   "equipmentId": 57516098,
+    //   "machineId": 501,
+    //   "protocol": "astm",
+    //   "transport": { "type": "tcp", "mode": "server", "host": "0.0.0.0", "port": 3010 },
+    //   "hostQuery": true,
+    //   "orderPoll": { "enabled": true, "download": false },
+    //   "filing": { "mode": "staged" },
+    //   "qc": { "sampleIdPrefixes": ["QC", "QC-", "CTRL", "CONTROL", "$"] },
+    //   "astm": { "dialect": "atellica" }
+    // },
+
+    // PARKED: HMIS raises ABO / RH / ABScr under EC011, the BC-6000's code.
+    // Give the NEO Iris its own code and move this block up.
+    // Stop the legacy Immucor.exe first — both would pick up the same files.
+    {
+      //Immucor NEO Iris blood bank (MachineID 301). Results only: the NEO
+      //writes files to its own share; they are moved to Completed once stored.
+      "id": "neo-iris",
+      "profile": "immucor-neo-iris",
+      "equipmentCode": "EC011",
+      "sharedEquipmentCode": true,
+      "equipmentId": 17754021,
+      "machineId": 301,
+      "transport": {
+        "type": "folder",
+        "path": "\\\\10.14.16.27\\results",
+        "username": "galileo",
+        "password": "galileo"
+      }
+    }
+  ]
+}

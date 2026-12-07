@@ -74,6 +74,7 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
+    "mysql2": "^3.26.1",
     "oracledb": "^6.10.0",
     "serialport": "^12.0.0"
   },

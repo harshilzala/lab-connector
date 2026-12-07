@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { renameSyncRetry } from '../queue/fs-retry.js';
 import { dirname, join } from 'node:path';
 import type { Logger } from '../logger.js';
 import type { MirthAcknowledgeItem } from '../types.js';
@@ -328,7 +329,7 @@ export class ParameterCatalogue {
     const tmp = this.file + '.tmp';
     try {
       writeFileSync(tmp, JSON.stringify(cat, null, 2));
-      renameSync(tmp, this.file); // atomic on the same volume
+      renameSyncRetry(tmp, this.file); // atomic on the same volume
     } catch (err) {
       // The catalogue is a cache. Failing to persist it must never stop a
       // result being filed; it stays correct in memory for this run.

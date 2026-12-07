@@ -458,6 +458,15 @@ export function toLisResultRows(
    * counts). Applied after unit scaling, before the word map.
    */
   decimals: Record<string, number> = {},
+  /**
+   * Parameters filed with a FIXED value whenever `withCode` is filed on the
+   * same labResultId — values the instrument never sends but the report needs.
+   * The CA-600's MNPT (parameter 4342) goes with every PT ("041"): HMIS lists
+   * it with no identifier, so nothing could ever match it otherwise. Only a
+   * pending row for that parameterId on the same labResultId is filled; a
+   * value already filed into it wins.
+   */
+  fixed: ReadonlyArray<{ parameterId: number; value: string; withCode: string }> = [],
 ): {
   rows: LisInboundResultRow[];
   unmatched: string[];
@@ -631,6 +640,32 @@ export function toLisResultRows(
       // A converted value no longer has the analyzer's unit, so it is not sent.
       ...(r.unit && factor === undefined ? { unit: r.unit } : {}),
       ...(r.abnormalFlag ? { abnormalFlag: r.abnormalFlag } : {}),
+    });
+  }
+
+  for (const f of fixed) {
+    const trigger = filedCodes.find((c) => key(c.testCode) === key(f.withCode));
+    if (!trigger) continue;
+    if (rows.some((x) => Number(x.parameterId) === f.parameterId && x.labResultId === trigger.labResultId)) continue;
+    const ctx = orderRows.find((x) => Number(x.parameterId) === f.parameterId && x.labResultId === trigger.labResultId);
+    if (!ctx || excludedIds.has(f.parameterId)) continue;
+    if (!seen.has(ctx)) {
+      seen.add(ctx);
+      matched.push(ctx);
+    }
+    filedCodes.push({ testCode: `#${f.parameterId}`, identifier: ctx.identifier ?? '', labResultId: ctx.labResultId });
+    rows.push({
+      sampleId: upload.barcode,
+      labServiceId: ctx.labServiceId,
+      labResultId: ctx.labResultId,
+      equipmentId: upload.equipmentId ?? ctx.equipmentId,
+      ipAddress: ctx.ipAddress,
+      portNo: ctx.portNo,
+      identifier: ctx.identifier ?? '',
+      resultValue: f.value,
+      isLoaded: false,
+      uniqueIdentifier: ctx.identifier ?? '',
+      parameterId: ctx.parameterId,
     });
   }
 

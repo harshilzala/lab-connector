@@ -6,6 +6,8 @@ import { AstmLink } from './astm/link.js';
 import { Abl9Link } from './abl9/link.js';
 import { Advia2120Link } from './advia/link.js';
 import { ClinitekAdvantusLink } from './clinitek/link.js';
+import { ClinitekStatusLink } from './clinitek/status-link.js';
+import { NeoIrisLink } from './neo-iris/link.js';
 import { KermitLink } from './kermit/link.js';
 import { Hl7Link } from './hl7/link.js';
 import { Gh900Link } from './gh900/link.js';
@@ -46,6 +48,17 @@ export function createProtocolLink(analyzer: AnalyzerConfig, transport: Transpor
       });
     case 'clinitek-advantus':
       return new ClinitekAdvantusLink(transport, { logger: logger.child({ codec: 'clinitek-advantus' }) });
+    case 'neo-iris':
+      // Immucor NEO Iris blood bank — ASTM LIS2-A2 records in result FILES on
+      // a Windows share (transport.type 'folder'), results-only. See src/codec/neo-iris/.
+      return new NeoIrisLink(transport, { logger: logger.child({ codec: 'neo-iris' }) });
+    case 'clinitek-status':
+      // Siemens CLINITEK Status+ — one comma-separated line per strip,
+      // results-only, no handshake. See src/codec/clinitek/status-link.ts.
+      return new ClinitekStatusLink(transport, {
+        maxAgeHours: analyzer.clinitekStatus.maxAgeHours,
+        logger: logger.child({ codec: 'clinitek-status' }),
+      });
     case 'hl7':
       // HL7 v2 over MLLP — the Erba H360 hematology analyzer. See src/codec/hl7/.
       return new Hl7Link(transport, {

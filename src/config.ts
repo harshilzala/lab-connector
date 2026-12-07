@@ -64,7 +64,23 @@ const SerialTransport = z.object({
   rts: z.boolean().default(true),
 });
 
-const TransportSchema = z.discriminatedUnion('type', [TcpTransport, SerialTransport]);
+/** Result FILES on a (Windows) share — the Immucor NEO Iris writes one file per
+ *  run. Polled, read once a file has stopped growing for `settleMs`, and moved
+ *  to `completedPath` (default <path>\Completed) only after its results are
+ *  stored. `username`/`password` sign in to the share when it needs them. */
+const FolderTransport = z.object({
+  type: z.literal('folder'),
+  path: z.string().min(1),
+  completedPath: z.string().optional(),
+  pattern: z.string().default('\\.txt$').refine(validRegex, 'not a valid regular expression'),
+  pollMs: z.number().int().min(1000).default(5000),
+  settleMs: z.number().int().min(0).default(3000),
+  retryMs: z.number().int().min(10_000).default(5 * 60_000),
+  username: z.string().optional(),
+  password: z.string().optional(),
+});
+
+const TransportSchema = z.discriminatedUnion('type', [TcpTransport, SerialTransport, FolderTransport]);
 
 // Derived from the dialect library so adding a machine there is the only edit
 // needed — see src/codec/astm/dialects.ts.
@@ -190,6 +206,12 @@ const Hl7Options = z.object({
 });
 
 /** Lifotronic GH900 Plus HbA1c analyzer — see src/codec/gh900. */
+/** CLINITEK Status+ (protocol "clinitek-status") — see src/codec/clinitek/status-link.ts. */
+const ClinitekStatusOptions = z.object({
+  /** Drop strips read more than this many hours ago (memory resends). 0 = off. */
+  maxAgeHours: z.number().min(0).default(48),
+});
+
 const Gh900Options = z.object({
   /** File a run whose test error code is E1/E2 (sampling too little / too
    *  much). Off by default: a mis-sampled run is not a result; it is logged
@@ -275,6 +297,11 @@ const AnalyzerSchema = z.object({
    *  are merged, so one tube's tests are found whichever code they sit under.
    *  Uniqueness still holds: a code may belong to exactly one analyzer. */
   extraEquipmentCodes: z.array(z.string()).default([]),
+  /** Allow this analyzer's equipment code to be claimed by other analyzers
+   *  that also set this flag. Both blocks must opt in, and neither may
+   *  download orders (orderPoll.download) — every tube on the code would be
+   *  pushed to every machine. Results-only / host-query machines only. */
+  sharedEquipmentCode: z.boolean().default(false),
   /** Numeric HMIS equipment id. Optional: used as a fallback in the acknowledge
    *  body and the results upload when a pending row does not carry one. */
   equipmentId: z.union([z.string(), z.number()]).optional(),
@@ -299,7 +326,7 @@ const AnalyzerSchema = z.object({
   /** Reported in the acknowledge body; derived from a TCP transport when unset. */
   ipAddress: z.string().optional(),
   portNo: z.string().optional(),
-  protocol: z.enum(['astm', 'abl9', 'hl7', 'kermit', 'advia2120i', 'clinitek-advantus', 'gh900', 'h100', 'alifax-roller', 'abl800']).default('astm'),
+  protocol: z.enum(['astm', 'abl9', 'hl7', 'kermit', 'advia2120i', 'clinitek-advantus', 'clinitek-status', 'gh900', 'h100', 'alifax-roller', 'abl800', 'neo-iris']).default('astm'),
   transport: TransportSchema,
   /** A SECOND link for the same machine, results only.
    *
@@ -316,6 +343,32 @@ const AnalyzerSchema = z.object({
   resultTransport: TransportSchema.optional(),
   sendDemographics: z.boolean().default(false),
   hostQuery: z.boolean().default(true),
+  /** Patient history (BC-6000): a local MySQL copy of each sample's patient
+   *  and the analyzer's values. With sendDemographics, a host query HMIS has
+   *  no order for is answered with the patient from here; every query also
+   *  writes a line with the patient's previous runs to
+   *  logs/history-<id>-<date>.log. `legacy` copies the retired middleware's
+   *  rows (every syncIntervalMs; 0 = once at start). Needs the optional
+   *  mysql2 package; without it (or the database) the query answers as before. */
+  history: z
+    .object({
+      enabled: z.boolean().default(false),
+      host: z.string().default('localhost'),
+      port: z.number().int().positive().default(3306),
+      user: z.string().default('lab_connector'),
+      password: z.string().default(''),
+      database: z.string().default('bc6000_history'),
+      queryTimeoutMs: z.number().int().positive().default(2000),
+      legacy: z
+        .object({
+          database: z.string().default('lab_integration_prod'),
+          equipmentId: z.number().int().default(524),
+          equipmentCode: z.string().default('EC011'),
+          syncIntervalMs: z.number().int().nonnegative().default(0),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
   /** Proactive order download — what makes the interface real-time.
    *
    *  Without it an order only reaches the analyzer when the analyzer asks
@@ -416,6 +469,11 @@ const AnalyzerSchema = z.object({
    *  2123 AND the smear row 2166 after the 2026-09-12 edit). A parameterId
    *  does not change when its name does. Prefer this over names. */
   excludeParameterIds: z.array(z.number().int().positive()).default([]),
+  /** Parameters filed with a fixed value whenever `withCode` is filed on the
+   *  same labResultId (the CA-600's MNPT with every PT) — see toLisResultRows. */
+  fixedParameters: z
+    .array(z.object({ parameterId: z.number().int().positive(), value: z.string().min(1), withCode: z.string().min(1) }))
+    .default([]),
   /** Complete a short sample id keyed on the instrument into the full HMIS
    *  barcode, as the retired middleware did for the Shela H360: the operators
    *  type "SF" + the last four digits ("sf0054") and HMIS calls the sample
@@ -651,6 +709,7 @@ const AnalyzerSchema = z.object({
   kermit: KermitOptions.prefault({}),
   hl7: Hl7Options.prefault({}),
   gh900: Gh900Options.prefault({}),
+  clinitekStatus: ClinitekStatusOptions.prefault({}),
   h100: H100Options.prefault({}),
   roller: RollerOptions.prefault({}),
   abl800: Abl800Options.prefault({}),
@@ -777,6 +836,11 @@ const ConfigSchema = z.object({
     acknowledgePath: z.string().default('/mirth/acknowledge'),
     /** POST — results upload. */
     resultsPath: z.string().default('/mirth/results'),
+    /** What each posted result row carries as `uniqueIdentifier`. "identifier"
+     *  (default): the HMIS identifier. "labResultId_parameterId": the
+     *  "<labResultId>_<parameterId>" key the legacy Results service posted
+     *  (Zydus Vadodara) — used whenever the row has both ids. */
+    uniqueIdentifier: z.enum(['identifier', 'labResultId_parameterId']).default('identifier'),
     timeoutMs: z.number().int().positive().default(15000),
     tlsRejectUnauthorized: z.boolean().default(true),
     /** Host name -> IPv4 address, resolved by the connector itself — a hosts
@@ -1450,6 +1514,61 @@ function translateImBlock(raw: unknown, warnings: string[]): unknown {
   return out;
 }
 
+/**
+ * Settings a site config may use that THIS build has no implementation for.
+ * They come from the Zydus Vadodara deployment build (D:\lab\deploy, built
+ * 2026-11-25 from a source line that is not in this repository). An analyzer
+ * that needs one is PARKED — left out of the running set with a startup
+ * warning — instead of failing the whole config or, worse, being run with the
+ * wrong protocol / order shape. Remove an entry once the feature is ported.
+ */
+const UNPORTED = {
+  protocol: {} as Record<string, string>,
+  profile: {} as Record<string, string>,
+  transport: {} as Record<string, string>,
+  dialect: {} as Record<string, string>,
+} as const;
+
+/** Why `block` cannot run on this build, or [] when it can. Reads the block
+ *  after profiles are applied, so profile-supplied values count too. */
+function unportedFeatures(block: Record<string, unknown>): string[] {
+  const why: string[] = [];
+  const pick = (table: Readonly<Record<string, string>>, v: unknown) => {
+    const label = typeof v === 'string' && Object.prototype.hasOwnProperty.call(table, v) ? table[v] : undefined;
+    if (label) why.push(label);
+  };
+  const obj = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  pick(UNPORTED.protocol, block.protocol);
+  pick(UNPORTED.profile, block.profile);
+  pick(UNPORTED.transport, obj(block.transport).type);
+  pick(UNPORTED.transport, obj(block.resultTransport).type);
+  pick(UNPORTED.dialect, obj(block.astm).dialect);
+  return why;
+}
+
+/** Drop the analyzers this build cannot run. */
+function parkUnported(rawConfig: unknown, warnings: string[]): unknown {
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) return rawConfig;
+  const cfg = rawConfig as Record<string, unknown>;
+  if (!Array.isArray(cfg.analyzers)) return rawConfig;
+  const keep: unknown[] = [];
+  for (const block of cfg.analyzers) {
+    if (!block || typeof block !== 'object' || Array.isArray(block)) {
+      keep.push(block);
+      continue;
+    }
+    const b = block as Record<string, unknown>;
+    const id = typeof b.id === 'string' ? b.id : '(no id)';
+    const why = unportedFeatures(b);
+    if (why.length) {
+      warnings.push(`analyzer "${id}" PARKED — not started: this build has no ${why.join(', ')}. Its results will not be received until that is ported (the D:\\lab\\deploy build has it).`);
+      continue;
+    }
+    keep.push(block);
+  }
+  return { ...cfg, analyzers: keep };
+}
+
 export function loadConfig(path = process.env.LAB_CONNECTOR_CONFIG || './config.json'): AppConfig {
   loadEnvFile(); // populate process.env from .env before applying overrides
   const abs = resolve(path);
@@ -1465,7 +1584,7 @@ export function loadConfig(path = process.env.LAB_CONNECTOR_CONFIG || './config.
   // so the schema validates the RESULT — a profile cannot bypass validation.
   // The `im` block becomes an ordinary analyzer block before that.
   const warnings: string[] = [];
-  const withEnv = applyEnvOverrides(applyProfiles(translateImBlock(liftHmisBlocks(raw), warnings)));
+  const withEnv = applyEnvOverrides(parkUnported(applyProfiles(translateImBlock(liftHmisBlocks(raw), warnings)), warnings));
   const parsed = ConfigSchema.safeParse(withEnv);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  • ${i.path.join('.')}: ${i.message}`).join('\n');
@@ -1476,18 +1595,30 @@ export function loadConfig(path = process.env.LAB_CONNECTOR_CONFIG || './config.
   // (or extra) would have both machines downloading the same order.
   // Judged per BLOCK, not per id: the `im` block and an analyzer entry may both
   // be called "im", and that is still two machines claiming one code.
-  const seen = new Map<string, { id: string; index: number }>();
+  // `sharedEquipmentCode: true` on BOTH blocks relaxes this for machines that
+  // never download orders (they would each receive every tube on the code).
+  const seen = new Map<string, { id: string; index: number; shared: boolean }>();
+  const downloads = (a: AnalyzerConfig) => a.orderPoll.enabled && a.orderPoll.download;
   parsed.data.analyzers.forEach((a, index) => {
+    const own = new Set<string>();
     for (const raw of [a.equipmentCode, ...a.extraEquipmentCodes]) {
       const code = raw.trim().toUpperCase();
+      if (own.has(code)) throw new Error(`Analyzer "${a.id}" lists equipment code "${raw}" twice.`);
+      own.add(code);
       const owner = seen.get(code);
-      if (owner && owner.index !== index) {
-        throw new Error(`Analyzers "${owner.id}" and "${a.id}" both claim equipment code "${raw}" — a code must identify exactly one machine.`);
-      }
       if (owner) {
-        throw new Error(`Analyzer "${a.id}" lists equipment code "${raw}" twice.`);
+        if (!owner.shared || !a.sharedEquipmentCode) {
+          throw new Error(`Analyzers "${owner.id}" and "${a.id}" both claim equipment code "${raw}" — a code must identify exactly one machine (set "sharedEquipmentCode": true on both to allow it).`);
+        }
+        const ownerBlock = parsed.data.analyzers[owner.index];
+        for (const b of ownerBlock ? [ownerBlock, a] : [a]) {
+          if (downloads(b)) {
+            throw new Error(`Analyzer "${b.id}" shares equipment code "${raw}" but downloads orders (orderPoll.download) — every tube would be sent to every machine on the code. Set "orderPoll": { "download": false } and rely on host query.`);
+          }
+        }
+        continue;
       }
-      seen.set(code, { id: a.id, index });
+      seen.set(code, { id: a.id, index, shared: a.sharedEquipmentCode });
     }
   });
   // Two blocks with one id would share a spool directory and a console card.
