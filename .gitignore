@@ -44,3 +44,9 @@ scripts/agent/state/
 # Run-only deployment folders produced by `npm run dist`. Carry a copy of
 # config.json and .env, so never commit them.
 deploy/
+
+# Secrets (HMIS / GenX / Tatva / Oracle credentials) — never commit.
+# Copy .env.example to .env on each machine.
+.env
+**/.env
+!.env.example
