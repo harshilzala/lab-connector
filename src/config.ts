@@ -443,6 +443,14 @@ const AnalyzerSchema = z.object({
    *  this is the escape hatch when the parameter is named after the report
    *  line rather than the instrument. */
   testCodeAliases: z.record(z.string(), z.string()).default({}),
+  /** Analyzer assay code → further HMIS `eqIdntifier`s its value is ALSO
+   *  filed into, when the sample has a pending row for them. Unlike an alias
+   *  it never replaces the code's own row: both are filled. For a service that
+   *  re-uses another assay's value under its own identifier — the VITROS Apo
+   *  B/A1 ratio (lsid 1844) lists "Apo_A1" / "Apo_B1" for the values the
+   *  analyzer reports as 506 / 507, which also file into their own services
+   *  (lsid 1845 / 1846); the legacy middleware filled all of them. */
+  testCodeCopies: z.record(z.string(), z.array(z.string())).default({}),
   /** HMIS `eqIdntifier` → the code the INSTRUMENT wants to see in an order
    *  download, for analyzers whose order vocabulary differs from their result
    *  vocabulary. The aliased code is sent IN ADDITION to the HMIS one, so a
