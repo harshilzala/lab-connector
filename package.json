@@ -61,6 +61,8 @@
     "tatva": "tsx test/tatva-client.test.ts",
     "dist": "node scripts/make-dist.mjs",
     "dist:seal": "node scripts/make-dist.mjs --seal",
+    "seal:password": "node scripts/make-seal-guard.mjs",
+    "seal:guard": "node test/seal-guard.test.mjs",
     "deploy": "node scripts/deploy.mjs",
     "config:sample": "tsx scripts/make-config-sample.ts",
     "rerun-strip": "tsx test/rerun-strip.test.ts",

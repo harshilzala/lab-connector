@@ -36,6 +36,7 @@ import { execFileSync } from 'node:child_process';
 import { createCipheriv, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadGuard, verifyPassword, readPasswordFromArgsEnv } from './seal-guard-lib.mjs';
 
 const HERE = import.meta.dirname;
 const DIST = join(HERE, 'dist');
@@ -50,6 +51,65 @@ if (!existsSync(BUNDLE)) {
   console.error('Either this deployment is already sealed, or it was never built.');
   console.error('Rebuild from the source checkout with:  npm run dist -- <this folder>');
   process.exit(1);
+}
+
+// ---- password gate -----------------------------------------------------------
+// Sealing is what binds a deployment to a machine, so it is what we guard. The
+// password is checked against seal-guard.json beside this script (a salted
+// scrypt hash — see seal-guard-lib.mjs); it is never stored and is never used
+// to RUN the connector, only to authorise this seal. So a copied deployment
+// cannot be re-sealed onto someone else's machine without it, while an
+// already-sealed site still restarts unattended with no password anywhere.
+//
+// Interactive by default; give it with --password=… or $SEAL_PASSWORD for an
+// unattended build. If no guard ships beside this script, sealing is NOT gated
+// (a connector built before a password was set) — say so loudly and go on.
+let guard;
+try {
+  guard = loadGuard(HERE);
+} catch (err) {
+  console.error('\n  ' + err.message + '\n');
+  process.exit(1);
+}
+if (guard) {
+  let password = readPasswordFromArgsEnv();
+  if (password == null) password = promptSealPassword();
+  if (!password || !verifyPassword(password, guard)) {
+    console.error('\n  REFUSING TO SEAL: wrong or missing seal password.');
+    console.error('  Supply it with  node seal.mjs --password=…  , the SEAL_PASSWORD');
+    console.error('  environment variable, or by typing it at the prompt.\n');
+    process.exit(1);
+  }
+  console.log('\n  seal password accepted');
+} else {
+  console.warn('\n  NOTE: no seal-guard.json beside this script — this deployment is NOT');
+  console.warn('  password-gated. Set a password in the source checkout with');
+  console.warn('  `npm run seal:password`, rebuild, and re-seal to enforce it.');
+}
+
+/** Read the seal password from the Windows console without echoing it. Uses
+ *  PowerShell (already a dependency here) and a SecureString, so the typed
+ *  characters are masked and never reach a command line. */
+function promptSealPassword() {
+  const ps = [
+    "$ErrorActionPreference='Stop';",
+    "[Console]::Error.Write('Seal password: ');",
+    '$s=Read-Host -AsSecureString;',
+    '$b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);',
+    'try{[Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)}',
+  ].join(' ');
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+      // stdin inherited so Read-Host can read the console; the prompt is written
+      // to stderr (inherited) and only the password comes back on stdout.
+      { encoding: 'utf8', windowsHide: true, stdio: ['inherit', 'pipe', 'inherit'] },
+    );
+    return out.replace(/\r?\n$/, '');
+  } catch {
+    return null;
+  }
 }
 
 /**
