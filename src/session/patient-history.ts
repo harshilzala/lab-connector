@@ -25,6 +25,8 @@ export type HistoryConfig = AnalyzerConfig['history'];
 
 /** A run is one sample's values that arrived within this gap of each other. */
 const RUN_GAP_MS = 120_000;
+/** How long to wait before trying an unavailable database again. */
+const RETRY_MS = 60_000;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS patient_sample (
@@ -101,20 +103,40 @@ async function loadMysql(): Promise<MysqlPromise> {
 export class PatientHistory {
   private pool: Pool | null = null;
   private syncTimer: NodeJS.Timeout | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
   private ready: Promise<boolean> | null = null;
   private syncing = false;
+  private stopped = false;
+  private failures = 0;
 
   constructor(
     private readonly opts: HistoryConfig,
     private readonly log: Logger,
     /** Tests: a stand-in for mysql2's createPool. */
     private readonly createPoolFn?: CreatePool,
+    /** Tests: a shorter retry than RETRY_MS. */
+    private readonly retryMs: number = RETRY_MS,
   ) {}
 
   start(): void {
+    this.stopped = false;
+    this.tryStart();
+  }
+
+  /** Open the database, retrying every RETRY_MS until it answers. The first
+   *  attempt runs while the connector is still starting every analyzer, and
+   *  on 2026-12-07 (17:37 and 19:15) its 5-second connect timed out under that
+   *  load although MySQL answered in 50 ms — with no retry, history then
+   *  stayed off until the next restart. */
+  private tryStart(): void {
     this.ready = this.ensureSchema();
     void this.ready.then((ok) => {
-      if (!ok || !this.opts.legacy.database) return;
+      if (this.stopped) return;
+      if (!ok) {
+        this.retryTimer = setTimeout(() => this.tryStart(), this.retryMs);
+        return;
+      }
+      if (!this.opts.legacy.database) return;
       void this.syncLegacy();
       if (this.opts.legacy.syncIntervalMs > 0) {
         this.syncTimer = setInterval(() => {
@@ -125,8 +147,11 @@ export class PatientHistory {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.syncTimer) clearInterval(this.syncTimer);
+    if (this.retryTimer) clearTimeout(this.retryTimer);
     this.syncTimer = null;
+    this.retryTimer = null;
     await this.pool?.end().catch(() => {});
   }
 
@@ -157,10 +182,18 @@ export class PatientHistory {
     try {
       const pool = await this.openPool();
       for (const sql of SCHEMA) await pool.query(sql);
-      this.log.info({ database: this.opts.database }, 'patient history ready');
+      this.log.info({ database: this.opts.database, attempts: this.failures + 1 }, 'patient history ready');
+      this.failures = 0;
       return true;
     } catch (err) {
-      this.log.error({ err: errText(err), database: this.opts.database }, 'patient history unavailable — the sample query answers without it');
+      this.failures++;
+      // Loud once, then quietly every retry — a database that is down stays
+      // visible without filling the log every minute.
+      const level = this.failures === 1 || this.failures % 30 === 0 ? 'error' : 'debug';
+      this.log[level](
+        { err: errText(err), database: this.opts.database, attempts: this.failures, retryInMs: this.retryMs },
+        'patient history unavailable — the sample query answers without it; retrying',
+      );
       return false;
     }
   }

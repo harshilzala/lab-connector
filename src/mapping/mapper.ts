@@ -279,6 +279,8 @@ export function willSyncIdentifier(
     allowTestCodes: readonly string[];
     ignoreTestCodes: readonly string[];
     testCodeAliases: Readonly<Record<string, string>>;
+    /** testCodeCopies: a copy target is filled like an alias target. */
+    testCodeCopies?: Readonly<Record<string, readonly string[]>>;
     excludeIdentifiers: readonly string[];
     excludeParameterIds?: readonly number[];
     canonicalCode?: (identifier: string) => string;
@@ -296,7 +298,9 @@ export function willSyncIdentifier(
   // Directly: an interfaced instrument code spelled like the row.
   if (cfg.allowTestCodes.some((code) => key(code) === k && filter.isInterfaced(code))) return true;
   // Through an alias: an interfaced instrument code mapped to this row.
-  return Object.entries(cfg.testCodeAliases).some(([code, target]) => key(target) === k && filter.isInterfaced(code));
+  if (Object.entries(cfg.testCodeAliases).some(([code, target]) => key(target) === k && filter.isInterfaced(code))) return true;
+  // Through a copy: an interfaced instrument code also filed into this row.
+  return Object.entries(cfg.testCodeCopies ?? {}).some(([code, targets]) => targets.some((t) => key(t) === k) && filter.isInterfaced(code));
 }
 
 /**
@@ -467,6 +471,14 @@ export function toLisResultRows(
    * value already filed into it wins.
    */
   fixed: ReadonlyArray<{ parameterId: number; value: string; withCode: string }> = [],
+  /**
+   * Analyzer assay code → further HMIS identifiers its value is ALSO filed
+   * into (config `testCodeCopies`). The code's own row (or its alias's) is
+   * still filled; each copy identifier with a pending row on this sample gets
+   * the same value. The VITROS 506 / 507 also fill the Apo B/A1 ratio
+   * service's "Apo_A1" / "Apo_B1" parameters.
+   */
+  copies: Readonly<Record<string, readonly string[]>> = {},
 ): {
   rows: LisInboundResultRow[];
   unmatched: string[];
@@ -524,22 +536,44 @@ export function toLisResultRows(
     for (const [from, to] of Object.entries(words)) m.set(from.trim().toLowerCase(), to);
     if (m.size) valueMapOf.set(k, m);
   }
-  const byCode = new Map<string, MirthAcknowledgeItem>();
-  // One identifier → several parameterIds is an HMIS master in flux, not a
-  // choice the connector may make: such a key is withheld from byCode.
+  // Identifier → the rows its value is filed into: ONE PER INVESTIGATION
+  // (labResultId). The same identifier on two investigations of a sample is
+  // the same analyte ordered twice — VITROS 303 albumin under both the Total
+  // Protein panel (labResultId A, parameter 1293) and Albumin-Serum
+  // (labResultId B) — and both are filled, as the legacy middleware did; 9
+  // samples 2026-11-26..12-07 had their albumin held back otherwise.
+  //
+  // One identifier on several PARAMETERS of the SAME investigation is an HMIS
+  // master in flux, not a choice the connector may make (ZHPN001's CBC: "WBC"
+  // on both the count 2123 and the smear row 2166, 2026-09-12): such a key is
+  // withheld entirely and reported as ambiguous.
+  const targetsOf = new Map<string, MirthAcknowledgeItem[]>();
   const ambiguousKeys = new Set<string>();
-  const seenIds = new Map<string, Set<string>>();
+  const paramsByResult = new Map<string, Map<string, Set<string>>>();
   for (const row of orderRows) {
     const k = key(row.identifier);
     if (!k || excluded.has(k)) continue; // a row this analyzer may not touch
     if (row.parameterId != null && excludedIds.has(Number(row.parameterId))) continue;
-    const ids = seenIds.get(k) ?? new Set<string>();
-    ids.add(String(row.parameterId ?? row.labResultId ?? ''));
-    seenIds.set(k, ids);
-    if (ids.size > 1) ambiguousKeys.add(k);
-    if (!byCode.has(k)) byCode.set(k, row); // first row wins among identical parameters (a re-order)
+    const rid = String(row.labResultId ?? '');
+    const byResult = paramsByResult.get(k) ?? new Map<string, Set<string>>();
+    paramsByResult.set(k, byResult);
+    const params = byResult.get(rid) ?? new Set<string>();
+    byResult.set(rid, params);
+    params.add(String(row.parameterId ?? ''));
+    if (params.size > 1) ambiguousKeys.add(k);
+    const list = targetsOf.get(k) ?? [];
+    targetsOf.set(k, list);
+    // First row wins within an investigation (a re-listed identical parameter).
+    if (!list.some((x) => String(x.labResultId ?? '') === rid)) list.push(row);
   }
-  for (const k of ambiguousKeys) byCode.delete(k);
+  for (const k of ambiguousKeys) targetsOf.delete(k);
+
+  const copiesOf = new Map<string, string[]>();
+  for (const [from, to] of Object.entries(copies)) {
+    const k = key(from);
+    const targets = (to ?? []).map(key).filter(Boolean);
+    if (k && targets.length) copiesOf.set(k, targets);
+  }
 
   const rows: LisInboundResultRow[] = [];
   const unmatched: string[] = [];
@@ -574,9 +608,20 @@ export function toLisResultRows(
     const own = key(r.testCode);
     // Try the analyzer's own code first: an alias must never shadow a code that
     // already matches a pending row.
-    const ctx = byCode.get(own) ?? (aliasOf.has(own) ? byCode.get(aliasOf.get(own)!) : undefined);
-    if (!ctx) {
-      if (ambiguousKeys.has(own) || (aliasOf.has(own) && ambiguousKeys.has(aliasOf.get(own)!))) ambiguous.push(r.testCode);
+    const primary = targetsOf.get(own) ?? (aliasOf.has(own) ? targetsOf.get(aliasOf.get(own)!) : undefined) ?? [];
+    // No usable own/alias row because that identifier is ambiguous: hold the
+    // code whole — copies included — so it is retried once the master is
+    // fixed, rather than marked filed with its own row still empty.
+    if (!primary.length && (ambiguousKeys.has(own) || (aliasOf.has(own) && ambiguousKeys.has(aliasOf.get(own)!)))) {
+      ambiguous.push(r.testCode);
+      unmatched.push(r.testCode);
+      continue;
+    }
+    const targets = [...primary];
+    for (const c of copiesOf.get(own) ?? []) {
+      for (const row of targetsOf.get(c) ?? []) if (!targets.includes(row)) targets.push(row);
+    }
+    if (!targets.length) {
       unmatched.push(r.testCode);
       continue;
     }
@@ -614,33 +659,35 @@ export function toLisResultRows(
       translated.push(`${r.testCode} ${value}->${word}`);
       value = word;
     }
-    if (!seen.has(ctx)) {
-      seen.add(ctx);
-      matched.push(ctx);
+    for (const ctx of targets) {
+      if (!seen.has(ctx)) {
+        seen.add(ctx);
+        matched.push(ctx);
+      }
+      filedCodes.push({ testCode: r.testCode, identifier: ctx.identifier, labResultId: ctx.labResultId });
+      rows.push({
+        sampleId: upload.barcode,
+        labServiceId: ctx.labServiceId,
+        labResultId: ctx.labResultId,
+        // The analyzer's OWN equipmentId, from config.json, is authoritative: it
+        // names the machine that actually produced the value. The pending row's
+        // equipmentId names whichever equipment the order was raised against,
+        // which is not necessarily the same machine, and is only a fallback for
+        // an analyzer whose config omits the id.
+        equipmentId: upload.equipmentId ?? ctx.equipmentId,
+        ipAddress: ctx.ipAddress,
+        portNo: ctx.portNo,
+        identifier: ctx.identifier,
+        resultValue: value,
+        // The server sets this when it loads the value; we always report false.
+        isLoaded: false,
+        uniqueIdentifier: ctx.identifier,
+        parameterId: ctx.parameterId,
+        // A converted value no longer has the analyzer's unit, so it is not sent.
+        ...(r.unit && factor === undefined ? { unit: r.unit } : {}),
+        ...(r.abnormalFlag ? { abnormalFlag: r.abnormalFlag } : {}),
+      });
     }
-    filedCodes.push({ testCode: r.testCode, identifier: ctx.identifier, labResultId: ctx.labResultId });
-    rows.push({
-      sampleId: upload.barcode,
-      labServiceId: ctx.labServiceId,
-      labResultId: ctx.labResultId,
-      // The analyzer's OWN equipmentId, from config.json, is authoritative: it
-      // names the machine that actually produced the value. The pending row's
-      // equipmentId names whichever equipment the order was raised against,
-      // which is not necessarily the same machine, and is only a fallback for
-      // an analyzer whose config omits the id.
-      equipmentId: upload.equipmentId ?? ctx.equipmentId,
-      ipAddress: ctx.ipAddress,
-      portNo: ctx.portNo,
-      identifier: ctx.identifier,
-      resultValue: value,
-      // The server sets this when it loads the value; we always report false.
-      isLoaded: false,
-      uniqueIdentifier: ctx.identifier,
-      parameterId: ctx.parameterId,
-      // A converted value no longer has the analyzer's unit, so it is not sent.
-      ...(r.unit && factor === undefined ? { unit: r.unit } : {}),
-      ...(r.abnormalFlag ? { abnormalFlag: r.abnormalFlag } : {}),
-    });
   }
 
   for (const f of fixed) {

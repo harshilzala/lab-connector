@@ -1407,6 +1407,7 @@ export class AnalyzerRuntime {
       allowTestCodes: this.cfg.allowTestCodes,
       ignoreTestCodes: this.cfg.ignoreTestCodes,
       testCodeAliases: this.cfg.testCodeAliases,
+      testCodeCopies: this.cfg.testCodeCopies,
       excludeIdentifiers: this.cfg.excludeIdentifiers,
       excludeParameterIds: this.cfg.excludeParameterIds,
       canonicalCode: this.cfg.protocol === 'astm' ? assayKey(this.cfg.astm.dialect) : undefined,
@@ -1808,6 +1809,7 @@ export class AnalyzerRuntime {
         this.cfg.testValueMap,
         this.cfg.testCodeDecimals,
         this.cfg.fixedParameters,
+        this.cfg.testCodeCopies,
       );
 
     const joined = join(orderRows);
@@ -2359,10 +2361,24 @@ export class AnalyzerRuntime {
         const known = await this.history.findPatient(lookup);
         if (known) [patient, patientFrom] = [known, `history (${known.source})`];
       }
+      // orderPoll.excludeTestCodes holds for a query reply too — on an analyzer
+      // with download:false (the VITROS) every download IS a query reply, and
+      // until 2026-12-07 the exclusion never reached it: VITROS-2 kept being
+      // programmed 991, and both were sent "612" / "Apo_*", none of them an
+      // assay they run. Applied AFTER downloadCodeAliases, so an excluded
+      // HMIS code can still bring in the instrument code it stands for
+      // (Apo_A1 → 506).
+      const skip = this.neverDownload();
+      const tests = this.downloadCodes(source.testCodes).filter((c) => !skip.has(codeKey(c)));
+      if (!tests.length) {
+        this.log.info({ barcode, lookup, ordered: source.testCodes }, 'pending rows are all excluded from download (orderPoll.excludeTestCodes) — sending empty download');
+        await this.link.sendOrders([]);
+        return;
+      }
       const order: OrderDownload = {
         // Reply with the barcode the analyzer sent so it matches its own sample.
         sampleId: barcode,
-        testCodes: this.downloadCodes(source.testCodes),
+        testCodes: tests,
         priority: source.priority,
         patient,
         specimenType: source.specimenType,
@@ -2374,7 +2390,7 @@ export class AnalyzerRuntime {
       // A query answer is a full download, so the poller need not repeat it.
       this.orders.markDownloaded(lookup, source.testCodes);
       this.log.info(
-        { barcode, tests: this.downloadCodes(source.testCodes), from: pending.found ? 'hmis' : 'order store' },
+        { barcode, tests, from: pending.found ? 'hmis' : 'order store' },
         pending.found ? 'order download sent to analyzer' : 'HMIS lists no pending rows — order download sent from the cached rows',
       );
 
@@ -2528,6 +2544,9 @@ export class AnalyzerRuntime {
     const set = new Set(allow.map((c) => c.trim().toLowerCase()));
     for (const [code, alias] of Object.entries(cfg.testCodeAliases ?? {})) {
       if (set.has(code.trim().toLowerCase())) set.add(alias.trim().toLowerCase());
+    }
+    for (const [code, targets] of Object.entries(cfg.testCodeCopies ?? {})) {
+      if (set.has(code.trim().toLowerCase())) for (const t of targets) set.add(t.trim().toLowerCase());
     }
     return set;
   }
