@@ -276,10 +276,29 @@ Requires Node 22+ and PM2 on PATH (\`npm install -g pm2\`). Nothing else.
     ecosystem.config.cjs   PM2 process definition
     seal.mjs               binds this folder to this machine (see below)
     magic\\                 the start/stop scripts
-    logs\\  spool\\          runtime state — never delete spool\\ while running
+    data\\                  the embedded database (one .db file per collection:
+                           wire + HMIS/lane logs, orders, results, the spool)
+    logs\\  spool\\          runtime state — never delete data\\ or spool\\ while running
 
-\`spool\\\` holds results that HMIS has not accepted yet. Deleting it loses
-patient data that has not been filed.
+\`data\\\` is the connector's local database (@seald-io/nedb, bundled in — no
+server to install). It holds the orders, the staged/queued results and the wire
+and HMIS/lane logs. \`spool\\failsafe\\\` is the safety net: if a database write
+ever fails, the result is written there and re-ingested on the next healthy
+start, so patient data is never lost. Deleting \`data\\\` or \`spool\\\` loses
+results HMIS has not yet accepted.
+
+## Retention
+
+Old rows are purged from the database automatically (config \`retention.policies\`,
+in days; a sweep runs every \`retention.sweepIntervalHours\`):
+
+    hmislog, lanelog   30 days   (the HMIS / per-lane evidence trail)
+    wirelog            7 days
+    orders, results    7 days
+    spool              7 days
+
+An undelivered spool row names its barcode in the log before it is purged. Set a
+policy to 0 to keep that collection forever.
 
 ## Serial analyzers and Auto Certify
 
@@ -301,7 +320,7 @@ From the source checkout, not here:
 A rebuild REPLACES \`config.json\` with the source checkout's copy; if the one
 here differed, it is kept beside it as \`config.json.bak-<timestamp>\`. So make
 lasting config changes in the source checkout, not here. \`.env\`,
-\`admin-auth.json\`, \`logs\\\` and \`spool\\\` are left untouched by a rebuild.
+\`admin-auth.json\`, \`data\\\`, \`logs\\\` and \`spool\\\` are left untouched by a rebuild.
 
 ## Sealing: binding this folder to this PC
 
