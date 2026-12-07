@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '../src/logger.js';
 import { toLisResultRows } from '../src/mapping/mapper.js';
+import { openDb } from '../src/db/index.js';
 import { ResultStore } from '../src/results/store.js';
 import { StagedFiler } from '../src/results/filer.js';
 import { HmisRefusedError } from '../src/hmis/client.js';
@@ -48,7 +49,7 @@ type Post = (rows: LisInboundResultRow[]) => { filed: number; message: string; u
 const codes = (rows: LisInboundResultRow[]) => rows.map((r) => r.identifier);
 
 function single(lane: Lane, over: { retry?: number; giveUp?: number } = {}) {
-  const store = new ResultStore(join(root, `s${n++}`), log);
+  const store = new ResultStore(openDb(null, log).collection('results'), `s${n++}`, log);
   const posts: string[][] = [];
   let behave: Post = (rows) => ({ filed: rows.length, message: 'ok' });
   const filer = new StagedFiler({
@@ -75,7 +76,7 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
 {
   const t = single('genx');
   t.setBehave(refuseFt4);
-  t.store.upsert(upload('S1', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S1', { TSH3: '2.1', FT4: '1.2' }));
   await t.filer.run('poll');
   const s = t.store.get('S1')!;
   check(!!s.values.TSH3!.filedAt && !s.values.FT4!.filedAt, '1: TSH3 filed, FT4 waiting');
@@ -96,7 +97,7 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
   t.setBehave(() => {
     throw new HmisRefusedError('filed 0', ['FT4']);
   });
-  t.store.upsert(upload('S2', { FT4: '1.2' }));
+  await t.store.upsert(upload('S2', { FT4: '1.2' }));
   const r = await t.filer.run('poll');
   check(entry(t.store, 'S2', 'genx')?.refusals === 1, '2: thrown HmisRefusedError recorded as refusal');
   check(!!t.store.get('S2')!.lastError && /filed 0/.test(t.store.get('S2')!.lastError!), `2: lastError set (${t.store.get('S2')!.lastError}); report errors=${r.errors}`);
@@ -108,7 +109,7 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
 {
   const t = single('genx');
   t.setBehave(refuseFt4);
-  t.store.upsert(upload('S3', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S3', { TSH3: '2.1', FT4: '1.2' }));
   await t.filer.run('poll');
   const until = Date.now() + GIVEUP + 100;
   while (Date.now() < until) {
@@ -128,7 +129,7 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
 {
   const t = single('genx');
   t.setBehave(refuseFt4);
-  t.store.upsert(upload('S4', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S4', { TSH3: '2.1', FT4: '1.2' }));
   await t.filer.run('poll');
   t.setBehave((rows) => ({ filed: rows.length, message: 'ok' }));
   await wait(RETRY + 80);
@@ -145,9 +146,9 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
 {
   const t = single('genx');
   t.setBehave(refuseFt4);
-  t.store.upsert(upload('S5', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S5', { TSH3: '2.1', FT4: '1.2' }));
   await t.filer.run('poll');
-  t.store.upsert(upload('S5', { TSH3: '2.1', FT4: '1.9' }, 'rerun'));
+  await t.store.upsert(upload('S5', { TSH3: '2.1', FT4: '1.9' }, 'rerun'));
   check(entry(t.store, 'S5', 'genx') === undefined, '5: rerun clears the lane refusal entry');
   t.setBehave((rows) => ({ filed: rows.length, message: 'ok' }));
   await t.filer.run('poll');
@@ -157,7 +158,7 @@ const entry = (store: ResultStore, b: string, lane: string, code = 'FT4') => (st
 
 // ---- 6 + 7 both mode --------------------------------------------------------
 function both(genxBehave: (barcode: string, rows: LisInboundResultRow[]) => ReturnType<Post>) {
-  const store = new ResultStore(join(root, `b${n++}`), log);
+  const store = new ResultStore(openDb(null, log).collection('results'), `b${n++}`, log);
   const posts: Record<string, string[][]> = { hinai: [], genx: [] };
   const genxCalls: string[] = [];
   const filer = new StagedFiler({
@@ -235,7 +236,7 @@ function both(genxBehave: (barcode: string, rows: LisInboundResultRow[]) => Retu
 {
   const t = single('genx', { giveUp: 0 });
   t.setBehave(refuseFt4);
-  t.store.upsert(upload('S8', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S8', { TSH3: '2.1', FT4: '1.2' }));
   await t.filer.run('poll');
   await wait(GIVEUP + 300);
   await t.filer.run('poll');
@@ -247,7 +248,7 @@ function both(genxBehave: (barcode: string, rows: LisInboundResultRow[]) => Retu
 // ---- 9 HINAI sanity ---------------------------------------------------------
 {
   const t = single('hinai');
-  t.store.upsert(upload('S9', { TSH3: '2.1', FT4: '1.2' }));
+  await t.store.upsert(upload('S9', { TSH3: '2.1', FT4: '1.2' }));
   const r = await t.filer.run('poll');
   check(r.filed === 1 && t.posts.length === 1 && t.posts[0]!.length === 2 && !!t.store.get('S9')!.values.FT4!.filedAt, '9: HINAI single lane files all, unchanged');
   await t.filer.run('poll');
@@ -257,9 +258,9 @@ function both(genxBehave: (barcode: string, rows: LisInboundResultRow[]) => Retu
 // ---- 10 store.markRefused ---------------------------------------------------
 {
   const t = single('genx');
-  t.store.upsert(upload('S10', { FT4: '1.2' }));
-  t.store.markRefused('S10', 'genx', ['FT4']);
-  t.store.markRefused('S10', 'genx', ['NOPE']);
+  await t.store.upsert(upload('S10', { FT4: '1.2' }));
+  await t.store.markRefused('S10', 'genx', ['FT4']);
+  await t.store.markRefused('S10', 'genx', ['NOPE']);
   const e = entry(t.store, 'S10', 'genx');
   check(e?.refusals === 1 && e?.refusedFirstAt === e?.refusedLastAt, '10: markRefused sets first/last/refusals; unknown code ignored');
 }

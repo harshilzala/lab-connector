@@ -1,16 +1,14 @@
 // Exercises the HMIS transaction log against the real gateway: a query that
 // finds orders, a query that finds none, and a result upload the server does
 // not match. Run with:  npx tsx test/hmis-audit.test.ts
-import { readFileSync, rmSync } from 'node:fs';
-import { HmisAudit } from '../src/hmis/audit.js';
+import { HmisAudit, type HmisAuditRow } from '../src/hmis/audit.js';
 import { HmisClient } from '../src/hmis/client.js';
+import { openDb } from '../src/db/index.js';
 import { logger } from '../src/logger.js';
 
-const BASE = './logs/hmis-audit-test.log';
-const audit = new HmisAudit(BASE, logger);
-// Entries land in the day file beside BASE (hmis-audit-test-YYYY-MM-DD.log).
-const FILE = audit.currentPath();
-rmSync(FILE, { force: true });
+const db = openDb(null, logger); // in-memory for this diagnostic
+const hmislog = db.collection<HmisAuditRow>('hmislog', [{ fieldName: 'sampleId' }, { fieldName: 'ts' }]);
+const audit = new HmisAudit(hmislog, 'hinai', logger);
 
 const client = new HmisClient({
   baseUrl: 'https://hims.zhhrpl.in/live/portal',
@@ -48,13 +46,14 @@ try {
   console.log('postResults threw as expected:', err instanceof Error ? err.message : err);
 }
 
-console.log('\n--- ' + FILE + ' ---');
-for (const line of readFileSync(FILE, 'utf8').trim().split('\n')) {
-  const e = JSON.parse(line);
+// record() is fire-and-forget; let the inserts settle before reading them back.
+await new Promise((r) => setTimeout(r, 100));
+const entries = await hmislog.find({}, { sort: { ts: 1 } });
+console.log('\n--- db:hmislog ---');
+for (const e of entries) {
   console.log(
     [e.ts, e.kind.padEnd(11), String(e.sampleId).padEnd(14), e.outcome.padEnd(13), 'http=' + e.httpStatus, 'rows=' + e.rows, e.durationMs + 'ms'].join('  '),
   );
 }
 console.log('\n--- full entry for the result upload ---');
-const last = readFileSync(FILE, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((e) => e.kind === 'result');
-console.log(JSON.stringify(last, null, 2));
+console.log(JSON.stringify(entries.find((e) => e.kind === 'result'), null, 2));

@@ -231,7 +231,7 @@ async function writeConfig(name: string, body: Record<string, unknown>): Promise
     file,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(dir, name, 'spool'),
+      spoolDir: join(dir, name, 'spool'), database: { dir: join(dir, name, 'data') },
       retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(dir, name, 'logs'), includeSpoolPending: true },
       admin: { host: '127.0.0.1', port: await freePort(), authFile: join(dir, name, 'admin-auth.json') },
       autoCertify: { enabled: false, logFile: null },
@@ -245,10 +245,11 @@ type StoredSample = {
   certified?: { genx?: number[] };
   values: Record<string, { value: string; filedAt: string | null; lanes?: Record<string, { filedAt: string | null; labResultId: number | null }> }>;
 };
-const stored = (name: string, barcode: string): StoredSample | null => {
-  const p = join(dir, name, 'spool', 'im', 'results', `${barcode}.json`);
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as StoredSample) : null;
-};
+let connector: Connector | null = null;
+// V2: the staged store is in the DB; read from the current connector's store
+// (the `name` identified which connector when these were separate dirs).
+const stored = (_name: string, barcode: string): StoredSample | null =>
+  ((connector as any)?.runtimes?.get('im')?.staged?.get(barcode) as StoredSample | undefined) ?? null;
 
 let failed = false;
 const fail = (err: unknown) => {
@@ -386,7 +387,7 @@ console.log('\n— im block, single hinai');
     },
   });
   const sender = resultSender(rp);
-  let connector: Connector | null = null;
+  connector = null;
   try {
     connector = new Connector(loadConfig(file), quiet);
     await connector.start();
@@ -484,7 +485,7 @@ console.log('\n— im block, single genx, GenX auto-certify');
   const sender = resultSender(rp);
   const certified = (line: string) => g.certifyCalls.filter((c) => c.lineId === line && c.ok).length;
   const attempts = (line: string) => g.certifyCalls.filter((c) => c.lineId === line).length;
-  let connector: Connector | null = null;
+  connector = null;
   try {
     connector = new Connector(loadConfig(file), quiet);
     await connector.start();
@@ -532,14 +533,13 @@ console.log('\n— im block, single genx, GenX auto-certify');
     assert.equal(certified('300001') + certified('300002') + certified('300003'), 3);
     console.log('✓ two more passes: no certify repeated, nothing re-posted');
 
-    // Auditing: GenX is the only lane in this process => hmis-<date>.log.
-    const files = readdirSync(logs);
-    const hmisLog = files.filter((f) => /^hmis-\d{4}-\d{2}-\d{2}(\.\d+)?\.log$/.test(f));
-    const lines = hmisLog.flatMap((f) => readFileSync(join(logs, f), 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { kind: string; url: string }));
-    assert.ok(lines.some((e) => e.kind === 'certify' && e.url.includes(CERTIFY)), 'certify calls audited as kind "certify" in hmis-<date>.log');
-    assert.ok(!files.some((f) => f.startsWith('hmis-genx-')), 'no hmis-genx file: GenX is the only lane');
+    // Auditing (V2): all transactions share the `hmislog` collection, tagged
+    // with their lane. GenX is the only lane here, so every row is lane "genx".
+    const lines = (await (connector as any).db.collection('hmislog').find({})) as Array<{ kind: string; url: string; lane: string }>;
+    assert.ok(lines.some((e) => e.kind === 'certify' && e.url.includes(CERTIFY)), 'certify calls audited as kind "certify" in db:hmislog');
+    assert.ok(lines.every((e) => e.lane === 'genx'), 'every audit row is tagged lane "genx" (the only lane)');
     assert.equal(h.seen.length, 0, 'HINAI is never called by a genx-only IM');
-    console.log('✓ certify calls audited in hmis-<date>.log; HINAI untouched');
+    console.log('✓ certify calls audited in db:hmislog; HINAI untouched');
   } catch (err) {
     fail(err);
   } finally {

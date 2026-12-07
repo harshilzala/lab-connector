@@ -1,9 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import type { Collection } from '../db/index.js';
 import type { Logger } from '../logger.js';
 import type { MirthAcknowledgeItem, PatientDemographics, PendingOrders } from '../types.js';
-import { safeSpoolId } from '../queue/spool.js';
-import { FileTextCache } from '../queue/file-cache.js';
 import type { Lane } from '../hmis/lanes.js';
 
 // =============================================================================
@@ -20,11 +17,13 @@ import type { Lane } from '../hmis/lanes.js';
 // to be filed against.
 //
 // The retired middleware solved this with a MySQL table that cached every row
-// it pulled. This is the same idea with no database: one JSON file per barcode
-// under spool/<analyzer>/orders/, written before anything is sent to the
-// analyzer, read back at result time. It also remembers which assay codes have
-// already been downloaded to the instrument, so the order poller can hand over
-// only what is new instead of re-programming a sample on every tick.
+// it pulled. V2 keeps the same idea in the embedded DB: one document per
+// barcode in the `orders` collection, tagged with its analyzer. Loaded into an
+// in-memory map at startup (init) so reads stay synchronous on the hot path;
+// every write updates the map AND is awaited to the DB, so a value is durable
+// before the caller moves on. The old per-barcode JSON files — and the
+// safeSpoolId filename fold that let "AB/CD" and "AB_CD" collide onto one file —
+// are gone; the map is keyed on the exact canonical barcode.
 //
 // A cache, not the source of truth: HMIS is still consulted live whenever the
 // store cannot answer, and entries age out after ORDER_RETENTION_DAYS.
@@ -34,7 +33,7 @@ import type { Lane } from '../hmis/lanes.js';
 export type OrderSource = 'poll' | 'query' | 'result' | 'import' | 'resend';
 
 export interface StoredOrder {
-  /** Canonical (trimmed, upper-cased) barcode — the file is named after it. */
+  /** Canonical (trimmed, upper-cased) barcode — the document key. */
   barcode: string;
   /** Barcode exactly as HMIS spells it, which is what the analyzer is sent. */
   sampleId: string;
@@ -55,6 +54,12 @@ export interface StoredOrder {
   source: OrderSource;
 }
 
+/** A stored order document: the order plus the analyzer it belongs to. */
+export interface StoredOrderRow extends StoredOrder {
+  _id: string;
+  analyzerId: string;
+}
+
 export interface UpsertResult {
   order: StoredOrder;
   /** Test codes present in `order` that the analyzer has not been given yet. */
@@ -62,8 +67,10 @@ export interface UpsertResult {
 }
 
 /** Entries untouched for this long are dropped — an order this old will never
- *  be resulted, and the row it holds is already history in HMIS too. */
-export const ORDER_RETENTION_DAYS = 30;
+ *  be resulted, and the row it holds is already history in HMIS too. Kept to
+ *  7 days (V2): matches retention.policies.orders, the short window the lab
+ *  asked for; an order unresulted for a week is not coming back. */
+export const ORDER_RETENTION_DAYS = 7;
 
 export function canonicalBarcode(barcode: string): string {
   return (barcode ?? '').trim().toUpperCase();
@@ -72,51 +79,65 @@ export function canonicalBarcode(barcode: string): string {
 /** How assay identifiers are compared everywhere the store looks at them. */
 export const codeKey = (identifier: string): string => (identifier ?? '').trim().toUpperCase();
 
+/** Reserved document id of the one-time lane-migration marker (see migrateLanes). */
+const LANES_MARKER = '__lanes__';
+
 export class OrderStore {
-  /** Lazily filled by count(); null means "re-read the directory". */
-  private cachedCount: number | null = null;
+  /** In-memory authoritative copy of this analyzer's orders, by canonical barcode. */
+  private readonly cache = new Map<string, StoredOrder>();
+  private loaded = false;
 
   constructor(
-    private readonly dir: string,
+    private readonly col: Collection<StoredOrderRow>,
+    private readonly analyzerId: string,
     private readonly logger: Logger,
     /** The lane a row with no `source` belongs to — the analyzer's FIRST
      *  lane. Rows stored before lanes existed carry none. */
     private readonly defaultLane?: Lane,
-  ) {
-    mkdirSync(dir, { recursive: true });
+  ) {}
+
+  /**
+   * Load this analyzer's orders into memory, then run the one-time lane
+   * migration. Call once before the store is used (orchestrator.start()).
+   */
+  async init(lanes?: readonly Lane[]): Promise<void> {
+    if (this.loaded) return;
+    const rows = await this.col.find({ analyzerId: this.analyzerId });
+    for (const r of rows) {
+      if (r._id === this.docId(LANES_MARKER)) continue; // the marker, not an order
+      const o = stripMeta(r);
+      if (o.barcode && Array.isArray(o.rows)) this.cache.set(o.barcode, o);
+    }
+    this.loaded = true;
+    if (lanes) await this.migrateLanes(lanes, this.logger);
   }
 
   get(barcode: string): StoredOrder | null {
     const key = canonicalBarcode(barcode);
     if (!key) return null;
-    return this.read(key);
+    return this.cache.get(key) ?? null;
   }
 
-  /** Every stored order. Reads the directory — for the console, not the poll loop. */
+  /** Every stored order — for the console. */
   list(): StoredOrder[] {
-    const out: StoredOrder[] = [];
-    for (const file of this.listFiles()) {
-      const o = this.read(file.replace(/\.json$/, ''));
-      if (o) out.push(o);
-    }
-    return out;
+    return [...this.cache.values()];
   }
 
   /**
    * Merge freshly fetched pending rows into the stored order for a barcode.
    *
-   * Rows are matched on their assay identifier. A row whose identifier is new
-   * is added. A row whose identifier is already stored but whose labResultId
-   * differs is a RE-ORDER (the old row was resulted or cancelled and the test
-   * raised again) — it replaces the stale row and is offered for download
-   * again. A row identical to what is stored changes nothing.
+   * Rows are matched on their assay identifier plus parameter. A row whose key
+   * is new is added. A row whose key is stored but whose labResultId differs is
+   * a RE-ORDER (the old row was resulted or cancelled and the test raised
+   * again) — it replaces the stale row and is offered for download again. A row
+   * identical to what is stored changes nothing.
    *
    * Returns the codes the analyzer has not been given yet, in the order HMIS
-   * listed them — minus `neverDownload` (orderPoll.excludeTestCodes): those
-   * are stored like any other row, so a result can still be joined, but are
-   * never reported as waiting to be programmed.
+   * listed them — minus `neverDownload` (orderPoll.excludeTestCodes): those are
+   * stored like any other row, so a result can still be joined, but are never
+   * reported as waiting to be programmed.
    */
-  upsert(
+  async upsert(
     barcode: string,
     pending: PendingOrders,
     source: OrderSource,
@@ -127,10 +148,10 @@ export class OrderStore {
        *  from `downloaded` and the instrument runs it again. */
       sameAssay?: (identifier: string) => string;
     } = {},
-  ): UpsertResult {
+  ): Promise<UpsertResult> {
     const key = canonicalBarcode(barcode);
     const now = new Date().toISOString();
-    const existing = this.read(key);
+    const existing = this.cache.get(key) ?? null;
 
     const order: StoredOrder = existing ?? {
       barcode: key,
@@ -219,7 +240,7 @@ export class OrderStore {
     // for those parameters under the order's labResultId, so any ABL800 order
     // that has 2211 rows gets the missing gas rows, cloned from a 2211 row.
     try {
-      if (/radiometer-abl800/.test(String(this.dir))) {
+      if (/radiometer-abl800/.test(this.analyzerId)) {
         const gas: Array<[string, number]> = [['pH', 1332], ['pCO2', 1333], ['pO2', 1334], ['HCO3-', 1336], ['ABE', 1337], ['sO2', 1339]];
         const rows = [...byCode.values()];
         const ids = new Set(rows.map((r) => String(r.identifier || '').toLowerCase()));
@@ -261,16 +282,14 @@ export class OrderStore {
     if (changed) {
       order.updatedAt = now;
       order.source = source;
-      this.write(order);
-      // A brand-new barcode is the only thing here that moves the count;
-      // re-writing an existing one does not.
-      if (existing === null && this.cachedCount !== null) this.cachedCount += 1;
+      this.cache.set(key, order);
+      await this.persist(order);
     }
     return { order, newCodes };
   }
 
   /** Record that these assay codes are now programmed on the analyzer. */
-  markDownloaded(barcode: string, codes: string[]): void {
+  async markDownloaded(barcode: string, codes: string[]): Promise<void> {
     const order = this.get(barcode);
     if (!order) return;
     const have = new Set(order.downloaded.map(codeKey));
@@ -284,53 +303,27 @@ export class OrderStore {
     }
     if (changed) {
       order.updatedAt = new Date().toISOString();
-      this.write(order);
+      await this.persist(order);
     }
   }
 
-  /**
-   * How many barcodes the store holds.
-   *
-   * Cached, because this is read by the admin status endpoint, which the
-   * dashboard polls every 5 seconds for every analyzer. Counting by listing the
-   * directory meant a synchronous readdir over hundreds of files ~50,000 times
-   * a day, on the same event loop that runs the ASTM and Kermit ACK timers —
-   * blocking it there risks a link timing out, not just a slow page.
-   *
-   * The count only moves when a barcode is added (upsert) or swept, and both
-   * update it, so the directory is read once per process rather than per poll.
-   */
+  /** How many barcodes the store holds. O(1) from the in-memory map. */
   count(): number {
-    if (this.cachedCount === null) this.cachedCount = this.listFiles().length;
-    return this.cachedCount;
+    return this.cache.size;
   }
 
   /** Drop entries not touched within the retention window. Returns how many. */
-  sweep(days = ORDER_RETENTION_DAYS, now = Date.now()): number {
+  async sweep(days = ORDER_RETENTION_DAYS, now = Date.now()): Promise<number> {
     const cutoff = now - days * 24 * 60 * 60 * 1000;
     let removed = 0;
-    for (const file of this.listFiles()) {
-      const path = join(this.dir, file);
-      try {
-        const st = statSync(path);
-        let stamp = st.mtimeMs;
-        try {
-          const o = JSON.parse(readFileSync(path, 'utf8')) as Partial<StoredOrder>;
-          const t = o.updatedAt ? Date.parse(o.updatedAt) : NaN;
-          if (Number.isFinite(t)) stamp = t;
-        } catch {
-          /* unreadable — fall back to mtime */
-        }
-        if (stamp >= cutoff) continue;
-        rmSync(path);
-        this.texts.forget(path);
-        removed++;
-      } catch (err) {
-        this.logger.warn({ path, err: err instanceof Error ? err.message : String(err) }, 'could not sweep an order entry');
-      }
+    for (const [key, order] of this.cache) {
+      const stamp = order.updatedAt ? Date.parse(order.updatedAt) : NaN;
+      if (Number.isFinite(stamp) && stamp >= cutoff) continue;
+      this.cache.delete(key);
+      removed++;
     }
     if (removed) {
-      this.cachedCount = null; // recount lazily on the next status read
+      await this.col.remove({ analyzerId: this.analyzerId, updatedAt: { $lt: new Date(cutoff).toISOString() } }, { multi: true });
       this.logger.info({ removed, days }, 'expired order entries removed');
     }
     return removed;
@@ -338,7 +331,7 @@ export class OrderStore {
 
   /**
    * One-time lane attribution of rows written before lanes existed (addendum
-   * C1). Runs only while `.lanes.json` is absent, then writes it, so it is
+   * C1). Runs only while the lane marker is absent, then writes it, so it is
    * never guessed again: every row written since is tagged when it is stored.
    *
    * Started in SINGLE mode, the old rows can only have come from that one
@@ -347,14 +340,12 @@ export class OrderStore {
    * file HINAI values against GenX line ids — so they are QUARANTINED: kept,
    * but never used to file, acknowledge, certify, force or rebuild a row.
    */
-  migrateLanes(lanes: readonly Lane[], log: Logger): { tagged: number; quarantined: number } {
-    const marker = join(this.dir, '.lanes.json');
+  async migrateLanes(lanes: readonly Lane[], log: Logger): Promise<{ tagged: number; quarantined: number }> {
     const out = { tagged: 0, quarantined: 0 };
-    if (existsSync(marker)) return out;
+    const marker = await this.col.findOne({ _id: this.docId(LANES_MARKER) });
+    if (marker) return out;
     const single = lanes.length === 1 ? lanes[0]! : null;
-    for (const file of this.listFiles()) {
-      const o = this.read(file.replace(/\.json$/, ''));
-      if (!o) continue;
+    for (const o of this.cache.values()) {
       let changed = false;
       for (const r of o.rows) {
         if (r.source !== undefined) continue;
@@ -369,12 +360,16 @@ export class OrderStore {
         }
         changed = true;
       }
-      if (changed) this.write(o);
+      if (changed) await this.persist(o);
     }
     try {
-      writeFileSync(marker, JSON.stringify({ migratedAt: new Date().toISOString(), lanes: [...lanes] }, null, 2));
+      await this.col.update(
+        { _id: this.docId(LANES_MARKER) },
+        { _id: this.docId(LANES_MARKER), analyzerId: this.analyzerId, migratedAt: new Date().toISOString(), lanes: [...lanes] } as unknown as StoredOrderRow,
+        { upsert: true },
+      );
     } catch (err) {
-      log.warn({ marker, err: err instanceof Error ? err.message : String(err) }, 'could not write the order-store lane marker — the migration runs again next start');
+      log.warn({ err: err instanceof Error ? err.message : String(err) }, 'could not write the order-store lane marker — the migration runs again next start');
     }
     if (out.quarantined) {
       log.warn(
@@ -388,54 +383,23 @@ export class OrderStore {
   }
 
   // ---------------------------------------------------------------------------
-  private fileFor(key: string): string {
-    return join(this.dir, `${safeSpoolId(key)}.json`);
+  private docId(barcode: string): string {
+    return `${this.analyzerId}:${barcode}`;
   }
 
-  /** Order file text kept in memory, re-validated by stat (see FileTextCache). */
-  private readonly texts = new FileTextCache();
-
-  private read(key: string): StoredOrder | null {
-    try {
-      const raw = this.texts.read(this.fileFor(key));
-      if (raw === null) return null;
-      const o = JSON.parse(raw) as StoredOrder;
-      if (!o || !Array.isArray(o.rows)) return null;
-      // The file name is a LOSSY fold of the barcode: safeSpoolId rewrites the
-      // characters Windows rejects, so "AB/CD" and "AB_CD" — or a QC id like
-      // "KN TG 2 <0.02" and "KN TG 2 _0.02" — land on the same file. Returning
-      // a neighbour's entry would hand this sample another sample's
-      // labResultIds and file its results against the wrong lab order, so the
-      // stored barcode has to agree with the one asked for.
-      if (o.barcode !== key) {
-        // upsert will now treat this barcode as new and overwrite the file, so
-        // the cached total no longer reflects what is on disk.
-        this.cachedCount = null;
-        this.logger.warn(
-          { asked: key, found: o.barcode, file: this.fileFor(key) },
-          'order-store file name collision — ignoring the stored entry and falling back to a live HMIS lookup',
-        );
-        return null;
-      }
-      return o;
-    } catch {
-      return null;
-    }
+  /** Write one order through to the DB, keyed by analyzer+barcode. */
+  private async persist(order: StoredOrder): Promise<void> {
+    const id = this.docId(order.barcode);
+    await this.col.update({ _id: id }, { _id: id, analyzerId: this.analyzerId, ...order }, { upsert: true });
   }
+}
 
-  private write(order: StoredOrder): void {
-    // temp file + rename inside: atomic on the same volume
-    this.texts.write(this.fileFor(order.barcode), JSON.stringify(order, null, 2));
-  }
-
-  private listFiles(): string[] {
-    try {
-      // Dot files are bookkeeping (.lanes.json), not orders.
-      return readdirSync(this.dir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
-    } catch {
-      return [];
-    }
-  }
+/** Drop the DB-only fields, leaving a plain StoredOrder. */
+function stripMeta(row: StoredOrderRow): StoredOrder {
+  const { _id, analyzerId, ...order } = row;
+  void _id;
+  void analyzerId;
+  return order;
 }
 
 /**

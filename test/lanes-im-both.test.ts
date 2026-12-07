@@ -203,7 +203,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     logLevel: 'error',
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     hmis: {
       mode: 'single',
       use: 'hinai',
@@ -242,16 +242,13 @@ writeFileSync(
     },
   }),
 );
-const stored = (barcode: string) => {
-  const p = join(dir, 'spool', 'im', 'results', `${barcode}.json`);
-  return existsSync(p)
-    ? (JSON.parse(readFileSync(p, 'utf8')) as {
-        lastError: string | null;
-        certified?: { genx?: number[] };
-        values: Record<string, { filedAt: string | null; lanes?: Record<string, { filedAt: string | null; labResultId: number | null }> }>;
-      })
-    : null;
-};
+// V2: the staged store is in the DB; read from the running connector's store.
+const stored = (barcode: string) =>
+  ((connector as any)?.runtimes?.get('im')?.staged?.get(barcode) as {
+    lastError: string | null;
+    certified?: { genx?: number[] };
+    values: Record<string, { filedAt: string | null; lanes?: Record<string, { filedAt: string | null; labResultId: number | null }> }>;
+  } | undefined) ?? null;
 const certifiedLines = () => sorted(certifyCalls.map((c) => String(c.lineId)));
 
 let failed = false;

@@ -4,14 +4,18 @@
 // This MUTATES real state — it retires the order it acknowledges. Run only
 // against a barcode you are willing to close out.
 //   npx tsx test/ack-live.test.ts
-import { HmisAudit } from '../src/hmis/audit.js';
+import { HmisAudit, type HmisAuditRow } from '../src/hmis/audit.js';
 import { HmisClient } from '../src/hmis/client.js';
 import { normalizePending } from '../src/hmis/pending.js';
+import { openDb } from '../src/db/index.js';
 import { logger } from '../src/logger.js';
 
 const SAMPLE = 'LB2609020570';
 const EQ_CODE = 'MGAPI1000';
 
+// In-memory: this is a live diagnostic that prints its result; the audit trail
+// is not the point, and a datafile has no business landing in the repo.
+const db = openDb(null, logger);
 const client = new HmisClient({
   baseUrl: 'https://hims.zhhrpl.in/live/portal',
   pendingPath: '/mirth/pending',
@@ -20,7 +24,7 @@ const client = new HmisClient({
   timeoutMs: 15000,
   tlsRejectUnauthorized: true,
   logger,
-  audit: new HmisAudit('./logs/hmis-acktest.log', logger),
+  audit: new HmisAudit(db.collection<HmisAuditRow>('hmislog'), 'hinai', logger),
 });
 
 const query = async (label: string) => {

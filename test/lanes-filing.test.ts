@@ -233,7 +233,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     logLevel: 'error',
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     hmis: {
       mode: 'single',
       use: 'hinai',
@@ -273,10 +273,10 @@ writeFileSync(
 type LaneState = { filedAt: string | null; identifier: string | null; labResultId: number | null; skipped?: 'operator' };
 type StoredValue = { value: string; filedAt: string | null; lanes?: Partial<Record<'hinai' | 'genx', LaneState>> };
 type StoredSample = { lastError: string | null; values: Record<string, StoredValue> };
-const stored = (barcode: string): StoredSample | null => {
-  const p = join(dir, 'spool', 'im', 'results', `${barcode}.json`);
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as StoredSample) : null;
-};
+// The staged store lives in the DB (V2); read the sample from the running
+// connector's own in-memory store rather than a file on disk.
+const stored = (barcode: string): StoredSample | null =>
+  ((connector as any)?.runtimes?.get('im')?.staged?.get(barcode) as StoredSample | undefined) ?? null;
 const hinaiFor = (b: string) => hinaiPosted.filter((r) => r.sampleId === b);
 const genxFor = (b: string) => genxFiled.filter((r) => r.accessionNumber === acc(b));
 

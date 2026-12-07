@@ -1,8 +1,6 @@
 import assert from 'node:assert';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { OrderStore } from '../src/orders/store.js';
+import { openDb } from '../src/db/index.js';
 import { groupPendingByBarcode, mergePending, normalizePending } from '../src/hmis/pending.js';
 import type { MirthAcknowledgeItem, PendingOrders } from '../src/types.js';
 
@@ -17,7 +15,15 @@ import type { MirthAcknowledgeItem, PendingOrders } from '../src/types.js';
 //   Run:  npx tsx test/order-store.test.ts
 
 const quiet = { child: () => quiet, info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {} } as any;
-const dir = mkdtempSync(join(tmpdir(), 'lab-orders-'));
+
+// All stores share one in-memory DB collection (keyed by analyzer+barcode), so a
+// second store is a "restart": it loads what the first persisted via init().
+const db = openDb(null, quiet);
+async function newStore(): Promise<OrderStore> {
+  const s = new OrderStore(db.collection('orders'), 'test', quiet);
+  await s.init();
+  return s;
+}
 
 function row(identifier: string, labResultId: number): MirthAcknowledgeItem {
   return {
@@ -44,41 +50,41 @@ function pending(rows: MirthAcknowledgeItem[]): PendingOrders {
   };
 }
 
-try {
-  const store = new OrderStore(dir, quiet);
+async function main() {
+  const store = await newStore();
 
   // first sighting → everything is new
-  let r = store.upsert('sf2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2)]), 'poll');
+  let r = await store.upsert('sf2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2)]), 'poll');
   assert.deepStrictEqual(r.newCodes, ['1.000000+035+1', '1.000000+032+1']);
   assert.strictEqual(r.order.barcode, 'SF2609050001', 'key is canonical');
   assert.strictEqual(r.order.sampleId, 'SF2609050001', 'sampleId as HMIS spelled it');
-  store.markDownloaded('SF2609050001', r.newCodes);
+  await store.markDownloaded('SF2609050001', r.newCodes);
 
   // same rows again → nothing to push
-  r = store.upsert('SF2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2)]), 'poll');
+  r = await store.upsert('SF2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2)]), 'poll');
   assert.deepStrictEqual(r.newCodes, [], 're-poll is idempotent');
 
   // a test added to the order → only that one
-  r = store.upsert('SF2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2), row('1.000000+074+1', 3)]), 'poll');
+  r = await store.upsert('SF2609050001', pending([row('1.000000+035+1', 1), row('1.000000+032+1', 2), row('1.000000+074+1', 3)]), 'poll');
   assert.deepStrictEqual(r.newCodes, ['1.000000+074+1']);
-  store.markDownloaded('SF2609050001', r.newCodes);
+  await store.markDownloaded('SF2609050001', r.newCodes);
 
   // re-order of an existing test (new labResultId) → offered again, old row replaced
-  r = store.upsert('SF2609050001', pending([row('1.000000+035+1', 99)]), 'poll');
+  r = await store.upsert('SF2609050001', pending([row('1.000000+035+1', 99)]), 'poll');
   assert.deepStrictEqual(r.newCodes, ['1.000000+035+1']);
   assert.strictEqual(r.order.rows.find((x) => x.identifier === '1.000000+035+1')!.labResultId, 99);
   assert.strictEqual(r.order.rows.length, 3, 'other rows kept');
 
   // the store answers result-time lookups without HMIS
-  const fresh = new OrderStore(dir, quiet); // a "restart"
+  const fresh = await newStore(); // a "restart"
   const got = fresh.get('sf2609050001 ');
   assert.ok(got && got.rows.length === 3, 'rows survive on disk');
   assert.strictEqual(got!.patient?.firstName, 'SHOBHIT');
   assert.strictEqual(fresh.count(), 1);
 
   // sweep keeps recent entries and drops stale ones
-  assert.strictEqual(fresh.sweep(30), 0);
-  assert.strictEqual(fresh.sweep(0, Date.now() + 1000), 1);
+  assert.strictEqual(await fresh.sweep(30), 0);
+  assert.strictEqual(await fresh.sweep(0, Date.now() + 1000), 1);
   assert.strictEqual(fresh.count(), 0);
 
   // ---- multi-sample poll reply → one order per barcode ----------------------
@@ -109,13 +115,12 @@ try {
   const none = mergePending([normalizePending([], { sampleId: 'X', eqCode: 'A' }), normalizePending([], { sampleId: 'X', eqCode: 'B' })]);
   assert.strictEqual(none.found, false);
 
-  // ---- a colliding file name must never return another tube's rows ---------
-  // safeSpoolId folds the characters Windows rejects, so "AB/CD" and "AB_CD"
-  // share one file. Handing back the neighbour's entry would file this sample's
-  // results against another sample's labResultIds.
+  // ---- distinct barcodes never cross tubes ---------------------------------
+  // The store is keyed on the exact canonical barcode (V2 DB), so "AB/CD" and
+  // "AB_CD" are different keys and one never returns the other's rows.
   {
-    const collide = new OrderStore(dir, quiet);
-    collide.upsert('AB_CD', pending([row('X1', 900)]), 'poll');
+    const collide = await newStore();
+    await collide.upsert('AB_CD', pending([row('X1', 900)]), 'poll');
     const other = collide.get('AB/CD');
     assert.strictEqual(other, null, 'a folded-name neighbour is not returned as this barcode');
     assert.strictEqual(collide.get('AB_CD')?.rows[0]?.labResultId, 900, 'the real barcode still reads back');
@@ -126,18 +131,18 @@ try {
   // It is read by /api/status on every 5s dashboard poll, so it must not scan
   // the directory each time — and must still track additions and sweeps.
   {
-    const counted = new OrderStore(dir, quiet);
+    const counted = await newStore();
     const before = counted.count();
-    counted.upsert('CNT-1', pending([row('Y1', 901)]), 'poll');
+    await counted.upsert('CNT-1', pending([row('Y1', 901)]), 'poll');
     assert.strictEqual(counted.count(), before + 1, 'a new barcode moves the count');
-    counted.upsert('CNT-1', pending([row('Y1', 901)]), 'poll');
+    await counted.upsert('CNT-1', pending([row('Y1', 901)]), 'poll');
     assert.strictEqual(counted.count(), before + 1, 're-writing an existing barcode does not');
-    assert.strictEqual(counted.sweep(0, Date.now() + 86_400_000) > 0, true, 'sweep removes aged entries');
+    assert.strictEqual(await counted.sweep(0, Date.now() + 86_400_000) > 0, true, 'sweep removes aged entries');
     assert.strictEqual(counted.count(), 0, 'the count re-derives after a sweep');
     console.log('order-store: count() cache tracks adds and sweeps');
   }
 
   console.log('order-store: OK');
-} finally {
-  rmSync(dir, { recursive: true, force: true });
 }
+
+main().catch((e) => { console.error(e); process.exit(1); });

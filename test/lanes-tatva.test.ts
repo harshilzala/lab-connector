@@ -39,7 +39,7 @@ const check = (name: string, fn: () => void) => {
 let n = 0;
 const load = (raw: Record<string, unknown>): AppConfig => {
   const p = join(dir, `c${++n}.json`);
-  writeFileSync(p, JSON.stringify({ logLevel: 'error', spoolDir: join(dir, 'spool'), ...raw }));
+  writeFileSync(p, JSON.stringify({ logLevel: 'error', spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') }, ...raw }));
   return loadConfig(p);
 };
 const rejects = (raw: Record<string, unknown>, re: RegExp) => assert.throws(() => load(raw), re);

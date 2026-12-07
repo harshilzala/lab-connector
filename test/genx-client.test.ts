@@ -184,10 +184,17 @@ await restarted.postResults([rows[0]!], 'ZHPN001');
 check('after restart the accession is read from the cache, no worklist call', seen.filter((s) => s.url.includes('/worklist')).length === wlBefore);
 
 // --- the live config parses with the genx block present ------------------------------
+// Only meaningful on a GenX deployment: a HINAI/Tatva config.json has no
+// hmis.genx block, so skip these two site checks there (as the bc6000 replay
+// skips when its analyzer is absent) rather than fail.
 const cfgText = readFileSync(new URL('../config.json', import.meta.url), 'utf8');
-const cfg = parseJsonc(cfgText) as { hmis: { api: string; genx: { serviceTests: Record<string, string[]> } } };
-check('config.json: api switch present', cfg.hmis.api === 'hinai' || cfg.hmis.api === 'mirth' || cfg.hmis.api === 'genx', cfg.hmis.api);
-check('config.json: genx block present', Array.isArray(cfg.hmis.genx.serviceTests.CBC));
+const cfg = parseJsonc(cfgText) as { hmis?: { api?: string; genx?: { serviceTests?: Record<string, string[]> } } };
+if (cfg.hmis?.genx?.serviceTests) {
+  check('config.json: api switch present', cfg.hmis.api === 'hinai' || cfg.hmis.api === 'mirth' || cfg.hmis.api === 'genx', cfg.hmis.api);
+  check('config.json: genx block present', Array.isArray(cfg.hmis.genx.serviceTests.CBC));
+} else {
+  console.log('SKIP config.json genx-block checks: this config.json has no hmis.genx block (not a GenX deployment)');
+}
 
 server.close();
 console.log(`\n${pass} passed, ${fail} failed`);

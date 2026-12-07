@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { interfacedCodeFilter, keepInterfacedResults, willSyncIdentifier } from '../src/mapping/mapper.js';
+import { openDb } from '../src/db/index.js';
 import { ResultStore, summarize } from '../src/results/store.js';
 import { PROFILE_LIBRARY } from '../src/profiles/index.js';
 import type { HmisResultUpload } from '../src/types.js';
@@ -73,7 +74,7 @@ console.log('✓ intake: 60 sent → 22 stored, 38 dropped');
 // ---- 3) the staged store and console see only the 22 -------------------
 {
   const dir = mkdtempSync(join(tmpdir(), 'lab-connector-intake-'));
-  const store = new ResultStore(dir);
+  const store = new ResultStore(openDb(null, console as never).collection('results'), 'intake', console as never);
   store.upsert(kept);
   const s = summarize(store.get('SF2609120042')!);
   assert.equal(s.total, 22, 'console counts "0 of 22"');
@@ -92,7 +93,7 @@ console.log('✓ intake: 60 sent → 22 stored, 38 dropped');
 //         reads "x of 22" and loses the dead weight on its next update -------
 {
   const dir = mkdtempSync(join(tmpdir(), 'lab-connector-legacy-'));
-  const store = new ResultStore(dir);
+  const store = new ResultStore(openDb(null, console as never).collection('results'), 'legacy', console as never);
   store.upsert(upload); // the unfiltered 60, as the old build stored them
   const legacy = store.get('SF2609120042')!;
   for (const v of Object.values(legacy.values)) if (!f.isInterfaced(v.testCode)) v.dropped = 'ignored';

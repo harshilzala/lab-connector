@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { GenxHmisClient } from '../src/hmis/genx.js';
 import { AnalyzerRuntime } from '../src/session/orchestrator.js';
+import { openDb, type Db } from '../src/db/index.js';
 import type { HmisResultUpload } from '../src/types.js';
 
 // =============================================================================
@@ -152,6 +153,8 @@ type Inner = {
   staged: { upsert(u: HmisResultUpload): unknown; get(b: string): Sample | null };
   pollOrders(): Promise<void>;
 };
+const dbs = new Map<string, Db>();
+const dbFor = (spool: string): Db => { let d = dbs.get(spool); if (!d) dbs.set(spool, (d = openDb(spool, rec))); return d; };
 function build(name: string, mode: 'both' | 'genx', extra: Record<string, unknown> = {}, port = 1) {
   const spool = join(root, name);
   mkdirSync(spool, { recursive: true });
@@ -160,7 +163,7 @@ function build(name: string, mode: 'both' | 'genx', extra: Record<string, unknow
     file,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(root, name, 'unused'),
+      spoolDir: join(root, name, 'unused'), database: { dir: join(root, name, 'data') },
       retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(root, name, 'logs'), includeSpoolPending: true },
       admin: { host: '127.0.0.1', port: 1, authFile: join(root, name, 'auth.json') },
       autoCertify: { enabled: false, logFile: null },
@@ -199,7 +202,7 @@ function build(name: string, mode: 'both' | 'genx', extra: Record<string, unknow
     logger: rec,
   });
   const gateways = mode === 'both' ? { hinai: H.gateway(), genx } : { genx };
-  const rt = new AnalyzerRuntime(cfg, gateways as any, spool, rec);
+  const rt = new AnalyzerRuntime(cfg, gateways as any, spool, rec, dbFor(spool));
   return { rt, inner: rt as unknown as Inner, H, spool };
 }
 let n = 0;
@@ -218,23 +221,21 @@ const pass = (inner: Inner) => inner.filer.run('timer');
 await check('C1: a migrated GenX row is replaced when GenX sends the same row, and the line then certifies', async () => {
   const B = 'FN1';
   // What the old code (api "genx") cached: one untagged row for GenX line 1201.
-  const orders = join(root, 'c1', 'chem', 'orders'); // written BEFORE the runtime exists
-  mkdirSync(orders, { recursive: true });
-  const T0 = '2026-10-10T08:00:00.000Z';
-  writeFileSync(
-    join(orders, `${B}.json`),
-    JSON.stringify({
-      barcode: B, sampleId: B,
-      rows: [{ sampleID: B, equipmentId: 1, identifier: 'TSH3', ipAddress: '', isTransmitted: true, labResultId: 1201, labServiceId: 10, portNo: '', parameterId: null, resultType: null }],
-      testCodes: ['TSH3'], patient: null, specimenType: null, priority: 'R', downloaded: ['TSH3'], firstSeenAt: T0, updatedAt: T0, source: 'poll',
-    }),
-  );
+  const T0 = new Date(Date.now() - 60 * 60 * 1000).toISOString(); // recent, so the start-time order sweep keeps it
+  // What the old code (api "genx") cached: one UNTAGGED row for GenX line 1201,
+  // seeded into the DB before the runtime exists (V2).
+  await dbFor(join(root, 'c1')).collection('orders').update({ _id: 'chem:' + B }, {
+    _id: 'chem:' + B, analyzerId: 'chem',
+    barcode: B, sampleId: B,
+    rows: [{ sampleID: B, equipmentId: 1, identifier: 'TSH3', ipAddress: '', isTransmitted: true, labResultId: 1201, labServiceId: 10, portNo: '', parameterId: null, resultType: null }],
+    testCodes: ['TSH3'], patient: null, specimenType: null, priority: 'R', downloaded: ['TSH3'], firstSeenAt: T0, updatedAt: T0, source: 'poll',
+  }, { upsert: true });
   // ...and the barcode -> accession memory the old GenX client kept beside it.
   writeFileSync(join(root, 'c1', 'acc.json'), JSON.stringify({ [B]: 'ACC' + B }));
   const { rt, inner } = build('c1', 'genx', { genxAutoCertify: true, filing: { mode: 'staged', passIntervalMs: 5000 } }, await freePort());
   await rt.start();
   try {
-    const rows0 = (JSON.parse(readFileSync(join(orders, `${B}.json`), 'utf8')) as { rows: Array<{ migrated?: boolean; source?: string }> }).rows;
+    const rows0 = ((await dbFor(join(root, 'c1')).collection('orders').findOne({ _id: 'chem:' + B })) as { rows: Array<{ migrated?: boolean; source?: string }> }).rows;
     assert.ok(rows0.length === 1 && rows0[0]!.migrated === true && rows0[0]!.source === 'genx', `migrated at start (${JSON.stringify(rows0)})`);
     stage(inner, B, { TSH3: '2.0' });
     await until('idle', () => !inner.filer.running);
@@ -245,7 +246,7 @@ await check('C1: a migrated GenX row is replaced when GenX sends the same row, a
     gx.tubes.push(gtube(B, [[1201, 'TSHONLY']]));
     await inner.pollOrders();
     await until('idle', () => !inner.filer.running);
-    const rows1 = (JSON.parse(readFileSync(join(orders, `${B}.json`), 'utf8')) as { rows: Array<{ identifier: string; migrated?: boolean; source?: string }> }).rows;
+    const rows1 = ((await dbFor(join(root, 'c1')).collection('orders').findOne({ _id: 'chem:' + B })) as { rows: Array<{ identifier: string; migrated?: boolean; source?: string }> }).rows;
     const tsh = rows1.filter((r) => r.identifier === 'TSH3');
     assert.ok(tsh.length === 1 && !tsh[0]!.migrated && tsh[0]!.source === 'genx', `the GenX-sent row replaced the migrated one (${JSON.stringify(rows1)})`);
     // Certify is owed on a fully filed sample: revisited at most every passIntervalMs.

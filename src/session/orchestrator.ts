@@ -8,7 +8,7 @@ import type { ProtocolLink, WireEvent } from '../codec/types.js';
 import { createTransport } from '../transport/index.js';
 import type { Transport } from '../transport/types.js';
 import { createProtocolLink } from '../codec/index.js';
-import { SpoolQueue } from '../queue/spool.js';
+import { SpoolQueue, type SpoolDoc } from '../queue/spool.js';
 import { ResultStore, snapshotOf, isLaneHold, isPatientHold, laneCounts, summarize, type StagedSample, type StagedSummary } from '../results/store.js';
 import { StagedFiler, genxFiled } from '../results/filer.js';
 import { compileCompletion } from '../results/complete.js';
@@ -35,9 +35,11 @@ import {
 } from '../hmis/pending.js';
 import { assayKey } from '../codec/astm/records.js';
 import { encodeTestCode } from '../codec/kermit/vitros250.js';
-import { OrderStore, ORDER_RETENTION_DAYS, codeKey, type StoredOrder } from '../orders/store.js';
+import { OrderStore, ORDER_RETENTION_DAYS, codeKey, type StoredOrder, type StoredOrderRow } from '../orders/store.js';
+import type { StagedDoc } from '../results/store.js';
 import { ParameterCatalogue } from '../orders/parameters.js';
-import { WireAudit } from './wire-audit.js';
+import { WireAudit, type WireLogRow } from './wire-audit.js';
+import { openDb, type Db } from '../db/index.js';
 import { PatientHistory, type HistoryPatient } from './patient-history.js';
 import { DailyLogFile } from '../maintenance/daily-log.js';
 
@@ -360,10 +362,12 @@ export class AnalyzerRuntime {
   private readonly transport: Transport;
   private readonly spool: SpoolQueue<HmisResultUpload>;
   private readonly log: Logger;
+  /** The embedded DB backing every store (the passed one, or in-memory for tests). */
+  private readonly db: Db;
   private readonly wireLog: WireLogEntry[] = [];
-  /** Durable copy of the same frames. The ring buffer above is 200 entries
-   *  and is lost on restart, so it cannot answer "the machine says it sent
-   *  that sample" — this file can. */
+  /** Durable copy of the same frames in the `wirelog` collection. The ring
+   *  buffer above is 200 entries and is lost on restart, so it cannot answer
+   *  "the machine says it sent that sample" — the DB can. */
   private readonly wireAudit: WireAudit | null;
   private lastMessageAt: string | null = null;
   /** Last NAK ZERO download solicitation from a VITROS 250; null on other links. */
@@ -458,13 +462,16 @@ export class AnalyzerRuntime {
     hmis: HmisGateway | LaneGateways,
     spoolRoot: string,
     logger: Logger,
-    /** Where to persist the wire log. Omitted (tests, ad-hoc runs) = memory only. */
-    wireLogFile?: string,
+    /** The embedded DB. Omitted (most tests, ad-hoc runs) = no wire log. */
+    db?: Db,
     /** retention.days — how long a staged value waits for its order before it
      *  is discarded. */
     private readonly retentionDays = 7,
     /** hmis.patientCheck (D9): off = no both-mode patient cross-check. */
     private readonly patientCheck = true,
+    /** Directory for the optional per-analyzer patient-history log. Omitted =
+     *  no history log file (the history feature can still run in memory). */
+    historyLogDir?: string,
   ) {
     this.log = logger.child({ analyzer: cfg.id });
     this.gateways = typeof (hmis as HmisGateway).getPending === 'function' ? { hinai: hmis as HmisGateway } : (hmis as LaneGateways);
@@ -476,17 +483,33 @@ export class AnalyzerRuntime {
     this.interfacedIdentifiers = AnalyzerRuntime.interfacedIdentifiersFor(cfg);
     this.transport = createTransport(cfg.transport, this.log);
     this.link = createProtocolLink(cfg, this.transport, this.log);
-    this.spool = new SpoolQueue<HmisResultUpload>(join(spoolRoot, cfg.id), this.log);
-    this.orders = new OrderStore(join(spoolRoot, cfg.id, 'orders'), this.log, this.lanes[0]);
-    // Rows written before lanes existed are attributed once, here (C1).
-    this.orders.migrateLanes(this.lanes, this.log);
+    // The DB backs every store. A test that passes none gets an in-memory DB,
+    // so the stores behave identically without touching the disk.
+    this.db = db ?? openDb(null, this.log);
+    this.spool = new SpoolQueue<HmisResultUpload>(
+      this.db.collection<SpoolDoc<HmisResultUpload>>('spool', [{ fieldName: 'analyzerId' }, { fieldName: 'state' }, { fieldName: 'createdAt' }]),
+      cfg.id,
+      join(spoolRoot, cfg.id),
+      this.log,
+    );
+    this.orders = new OrderStore(
+      this.db.collection<StoredOrderRow>('orders', [{ fieldName: 'analyzerId' }, { fieldName: 'updatedAt' }]),
+      cfg.id,
+      this.log,
+      this.lanes[0],
+    );
+    // Rows written before lanes existed are attributed once, in start() via
+    // this.orders.init() — after the store has loaded from the DB.
     this.parameters = new ParameterCatalogue(ParameterCatalogue.fileFor(join(spoolRoot, cfg.id)), this.log);
-    this.wireAudit = wireLogFile ? new WireAudit(wireLogFile, this.log) : null;
+    this.wireAudit = new WireAudit(
+      this.db.collection<WireLogRow>('wirelog', [{ fieldName: 'analyzerId' }, { fieldName: 'at' }]),
+      cfg.id,
+      this.log,
+    );
     this.history = cfg.history?.enabled ? new PatientHistory(cfg.history, this.log.child({ part: 'history' })) : null;
-    this.historyLog = this.history && wireLogFile ? new DailyLogFile(join(dirname(wireLogFile), `history-${cfg.id}.log`), this.log) : null;
-    // Start the console's Wire log from what is already on disk, so a restart
-    // does not blank it while the analyzer's last exchanges are still relevant.
-    if (this.wireAudit) this.wireLog.push(...this.wireAudit.recent(200));
+    this.historyLog = this.history && historyLogDir ? new DailyLogFile(join(historyLogDir, `history-${cfg.id}.log`), this.log) : null;
+    // The console's Wire log is seeded from the DB in start(), so a restart does
+    // not blank it while the analyzer's last exchanges are still relevant.
 
     // Both HMIS mode files only through the staged store: a value has to
     // remember which systems it has reached, and the queue cannot.
@@ -494,9 +517,13 @@ export class AnalyzerRuntime {
       this.log.info({ filingMode: cfg.filing.mode }, 'both HMIS mode files through the staged store');
     }
     if (cfg.filing.mode === 'staged' || this.both) {
-      this.staged = new ResultStore(join(spoolRoot, cfg.id, 'results'), this.log, this.lanes);
-      // A value owed only to a lane this analyzer no longer uses is done (C3).
-      this.staged.settleLanes();
+      this.staged = new ResultStore(
+        this.db.collection<StagedDoc>('results', [{ fieldName: 'analyzerId' }, { fieldName: 'updatedAt' }, { fieldName: 'firstReceivedAt' }]),
+        cfg.id,
+        this.log,
+        this.lanes,
+      );
+      // The staged store is loaded, and C3-settled, in start() via init().
       this.filer = new StagedFiler({
         store: this.staged,
         // Both mode: the union of the lanes' rows, for barcode completion only.
@@ -687,13 +714,38 @@ export class AnalyzerRuntime {
     };
   }
 
+  /**
+   * Load every store's in-memory cache from the DB, attribute pre-lanes rows
+   * (C1), settle lanes (C3) and seed the console's wire log. Idempotent (each
+   * store's init guards itself). start() calls this first; tests that drive the
+   * runtime's internals without start() call it to get the same loaded state.
+   */
+  async init(): Promise<void> {
+    await this.orders.init(this.lanes);
+    await this.spool.init();
+    if (this.staged) {
+      await this.staged.init();
+      // A value owed only to a lane this analyzer no longer uses is done (C3).
+      await this.staged.settleLanes();
+    }
+    // Seed the console's Wire log from the DB, so a restart does not blank it
+    // while the analyzer's last exchanges are still relevant.
+    if (this.wireAudit) {
+      const history = await this.wireAudit.recent(200);
+      this.wireLog.unshift(...history);
+      if (this.wireLog.length > 200) this.wireLog.length = 200;
+    }
+  }
+
   async start(): Promise<void> {
+    // Load the stores from the DB before anything reads, polls or drains them.
+    await this.init();
     // A staged analyzer files from its result store (see startStaged); a
     // queued one delivers spooled items in order — a throw here keeps the
     // item queued.
     this.history?.start();
     if (this.staged && this.filer) {
-      this.startStaged(this.staged, this.filer);
+      await this.startStaged(this.staged, this.filer);
     } else this.spool.start(async (payload) => {
       // The results endpoint files against labResultId, which only the order
       // row carries — so join the analyzer's values back to the pending rows
@@ -799,7 +851,7 @@ export class AnalyzerRuntime {
           // that later files some of its codes splits again.
           filedAnalytes: (payload.filedAnalytes ?? 0) + rows.length,
         };
-        this.spool.enqueue(remainder, remainder.messageId);
+        await this.spool.enqueue(remainder, remainder.messageId);
         this.log.warn(
           { barcode: payload.barcode, requeued: unmatched, id: remainder.messageId },
           'results without an order row re-queued on their own — they will file once the order exists',
@@ -812,10 +864,10 @@ export class AnalyzerRuntime {
       this.log.info({ endpoint: this.resultTransport.describe }, 'result channel started');
     }
 
-    const sweep = () => {
-      this.orders.sweep(ORDER_RETENTION_DAYS);
+    const sweep = async () => {
+      await this.orders.sweep(ORDER_RETENTION_DAYS);
       if (this.staged) {
-        const r = this.staged.sweep(this.retentionDays, this.cfg.filing.keepFiledDays);
+        const r = await this.staged.sweep(this.retentionDays, this.cfg.filing.keepFiledDays);
         if (r.discarded || r.cleared) {
           this.log.info(
             { ...r, unfiledDays: this.retentionDays, filedDays: this.cfg.filing.keepFiledDays },
@@ -824,8 +876,8 @@ export class AnalyzerRuntime {
         }
       }
     };
-    sweep();
-    this.sweepTimer = setInterval(sweep, ORDER_SWEEP_INTERVAL_MS);
+    void sweep();
+    this.sweepTimer = setInterval(() => void sweep(), ORDER_SWEEP_INTERVAL_MS);
 
     if (this.cfg.orderPoll.enabled) {
       const { intervalMs, lookbackDays, download } = this.cfg.orderPoll;
@@ -1121,7 +1173,7 @@ export class AnalyzerRuntime {
                   // so a result can still be joined, but the code must not come back
                   // as waiting to be programmed. Leaving it off is what put the
                   // derived values into the VITROS 250's sample program.
-                  const { order, newCodes } = this.orders.upsert(pending.sampleId, pending, 'poll', { neverDownload, sameAssay: this.foldAssays() });
+                  const { order, newCodes } = await this.orders.upsert(pending.sampleId, pending, 'poll', { neverDownload, sameAssay: this.foldAssays() });
                   void this.history?.recordPatient(pending.sampleId, pending.patient);
                   if (collected) {
                     // The LAST upsert of a tube sees every lane's rows, so its
@@ -1198,7 +1250,7 @@ export class AnalyzerRuntime {
       const programmed = new Set(order.downloaded.map(key));
       const ofProgrammed = newCodes.filter((c) => programmed.has(key(c)));
       if (ofProgrammed.length) {
-        this.orders.markDownloaded(order.sampleId, ofProgrammed);
+        await this.orders.markDownloaded(order.sampleId, ofProgrammed);
         this.log.info(
           { barcode: order.sampleId, alreadyOrdered: ofProgrammed },
           'same assay ordered in both HMIS systems — already programmed, not sent again',
@@ -1253,7 +1305,7 @@ export class AnalyzerRuntime {
           specimenType: order.specimenType,
         },
       ]);
-      this.orders.markDownloaded(order.sampleId, [...codes, ...alsoDone]);
+      await this.orders.markDownloaded(order.sampleId, [...codes, ...alsoDone]);
       if (alsoDone.length) {
         this.log.info(
           { barcode: order.sampleId, sent: codes, sameAssay: alsoDone },
@@ -1378,13 +1430,13 @@ export class AnalyzerRuntime {
     return this.spool.listFailed(limit);
   }
 
-  retryFailed(id: string): boolean {
+  async retryFailed(id: string): Promise<boolean> {
     return this.spool.requeueFailed(id);
   }
 
   /** Drops a queued or parked sample — it will never be sent to the HMIS. */
-  discardSpooled(id: string): boolean {
-    const dropped = this.spool.discard(id);
+  async discardSpooled(id: string): Promise<boolean> {
+    const dropped = await this.spool.discard(id);
     if (dropped) this.log.warn({ id }, 'spool item removed from the queue by an operator');
     return dropped;
   }
@@ -1478,7 +1530,7 @@ export class AnalyzerRuntime {
       );
     }
     const source: ResendReport['source'] = pending?.found ? 'hmis' : 'store';
-    const stored = pending?.found ? this.orders.upsert(lookup, pending, 'resend', { sameAssay: this.foldAssays() }).order : this.orders.get(lookup);
+    const stored = pending?.found ? (await this.orders.upsert(lookup, pending, 'resend', { sameAssay: this.foldAssays() })).order : this.orders.get(lookup);
     if (!stored) return null;
     const order: OrderDownload = {
       sampleId: stored.sampleId,
@@ -1502,7 +1554,7 @@ export class AnalyzerRuntime {
       this.log.error({ barcode: lookup, tests: order.testCodes, err: message }, 're-send failed — the analyzer did not take the order');
       throw new Error(`the analyzer did not accept the order: ${message}`);
     }
-    this.orders.markDownloaded(lookup, this.both ? this.programmable(stored.testCodes) : order.testCodes);
+    await this.orders.markDownloaded(lookup, this.both ? this.programmable(stored.testCodes) : order.testCodes);
     this.downloadedCount++;
     this.pushStats.sent++;
     this.pushStats.lastSentAt = new Date().toISOString();
@@ -1599,17 +1651,17 @@ export class AnalyzerRuntime {
 
   /** Move a mistyped sample to its real barcode and file it. Returns the
    *  barcode it now sits under, or null when `from` is unknown. */
-  stagedRekey(from: string, to: string): string | null {
+  async stagedRekey(from: string, to: string): Promise<string | null> {
     if (!this.staged || !this.filer) return null;
-    const moved = this.staged.rekey(from, to);
+    const moved = await this.staged.rekey(from, to);
     if (!moved) return null;
     void this.filer.run('rekey', moved.barcode);
     return moved.barcode;
   }
 
   /** Drops a staged sample — its unfiled values will never reach HMIS. */
-  stagedRemove(barcode: string): boolean {
-    const ok = this.staged?.remove(normalizeBarcode(barcode)) ?? false;
+  async stagedRemove(barcode: string): Promise<boolean> {
+    const ok = (await this.staged?.remove(normalizeBarcode(barcode))) ?? false;
     if (ok) this.log.warn({ barcode: normalizeBarcode(barcode) }, 'staged sample removed by an operator');
     return ok;
   }
@@ -1674,7 +1726,7 @@ export class AnalyzerRuntime {
     // GenX marks only what it placed (D2); a value replaced meanwhile stays
     // pending (D6).
     const filed = this.genxRows(this.lanes[0]) ? genxFiled(joined.filedCodes, cached, res.unmatched) : joined.filedCodes;
-    this.staged.markFiled(s.barcode, filed as typeof joined.filedCodes, undefined, this.lanes[0], snapshotOf(s));
+    await this.staged.markFiled(s.barcode, filed as typeof joined.filedCodes, undefined, this.lanes[0], snapshotOf(s));
     try {
       await this.hmis.acknowledge(joined.matched, this.cfg.equipmentCode);
     } catch (err) {
@@ -1768,11 +1820,11 @@ export class AnalyzerRuntime {
    * queue is left empty. Then the filing pass runs on its timer; it also runs
    * after every order poll and on every inbound result.
    */
-  private startStaged(store: ResultStore, filer: StagedFiler): void {
+  private async startStaged(store: ResultStore, filer: StagedFiler): Promise<void> {
     let imported = 0;
     for (const env of [...this.spool.listPending(10_000), ...this.spool.listFailed(10_000)]) {
-      const { changed } = store.upsert(env.payload, env.createdAt);
-      this.spool.discard(env.id);
+      const { changed } = await store.upsert(env.payload, env.createdAt);
+      await this.spool.discard(env.id);
       imported++;
       this.log.info(
         { id: env.id, barcode: env.payload.barcode, values: changed.length, attempts: env.attempts },
@@ -1982,7 +2034,7 @@ export class AnalyzerRuntime {
         }
         if (this.staged && this.filer) {
           // Stored first, filed after — the old middleware's order of events.
-          const { changed, unchanged } = this.staged.upsert(u);
+          const { changed, unchanged } = await this.staged.upsert(u);
           this.log.info(
             { barcode: u.barcode, values: u.results.length, changed: changed.length, unchanged: unchanged.length },
             changed.length ? 'results staged for filing' : 'results re-sent by the analyzer — already held, nothing new',
@@ -1990,7 +2042,7 @@ export class AnalyzerRuntime {
           void this.filer.run('message', u.barcode);
           continue;
         }
-        this.spool.enqueue(u, u.messageId); // messageId is deterministic → idempotent
+        await this.spool.enqueue(u, u.messageId); // messageId is deterministic → idempotent
         this.log.info({ barcode: u.barcode, count: u.results.length, qc: u.isQc }, 'results queued for upload');
       }
     }
@@ -2257,7 +2309,7 @@ export class AnalyzerRuntime {
         source: 'hinai',
       });
       if (!adopted.found) return;
-      this.orders.upsert(lookup, adopted, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
+      await this.orders.upsert(lookup, adopted, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
       this.log.warn(
         { barcode: lookup, labResultId: src.labResultId, fromEquipment: src.equipmentCode, fromParameter: src.parameterId },
         'LOCAL PATCH: APTT order not listed under EC026 — saved as EC026 APTT-FS (parameter 9504) for this tube',
@@ -2297,7 +2349,7 @@ export class AnalyzerRuntime {
 
       // Remember the rows: the result comes back in a LATER message and needs
       // their labResultId to be filable.
-      if (pending.ackItems.length) this.orders.upsert(lookup, pending, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
+      if (pending.ackItems.length) await this.orders.upsert(lookup, pending, 'query', { neverDownload: this.neverDownload(), sameAssay: this.foldAssays() });
       if (pending.found) void this.history?.recordPatient(lookup, pending.patient);
 
       // HMIS drops a sample's rows from the pending list and offers them
@@ -2388,7 +2440,7 @@ export class AnalyzerRuntime {
       await this.link.sendOrders([order]);
       this.logHistoryQuery(barcode, lookup, patient, patientFrom);
       // A query answer is a full download, so the poller need not repeat it.
-      this.orders.markDownloaded(lookup, source.testCodes);
+      await this.orders.markDownloaded(lookup, source.testCodes);
       this.log.info(
         { barcode, tests, from: pending.found ? 'hmis' : 'order store' },
         pending.found ? 'order download sent to analyzer' : 'HMIS lists no pending rows — order download sent from the cached rows',
@@ -2600,7 +2652,7 @@ export class AnalyzerRuntime {
     // rows after a previous upload already acknowledged them.
     const pending = await this.fetchPending(lookup, true, [lane]);
     if (pending.ackItems.length) {
-      return this.rowsOfLane(this.orders.upsert(lookup, pending, 'result', { sameAssay: this.foldAssays() }).order.rows, lane);
+      return this.rowsOfLane((await this.orders.upsert(lookup, pending, 'result', { sameAssay: this.foldAssays() })).order.rows, lane);
     }
     return mine;
   }

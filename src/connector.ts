@@ -7,7 +7,8 @@ import { GenxHmisClient } from './hmis/genx.js';
 import { GenxLimsClient } from './hmis/genx-lims.js';
 import { ResultRoutedGateway, TATVA_LABEL, makeTatvaClient, tatvaClientOptions, tatvaEquipmentOptions, tatvaTls, type ResultSink } from './hmis/tatva.js';
 import { TatvaEquipmentClient } from './hmis/tatva-equipment.js';
-import { HmisAudit } from './hmis/audit.js';
+import { HmisAudit, type HmisAuditRow } from './hmis/audit.js';
+import { openDb, type Db } from './db/index.js';
 import { RetentionSweeper } from './maintenance/retention.js';
 import { AnalyzerRuntime, type LaneGateways } from './session/orchestrator.js';
 import { LANES, describeLanes, type Lane } from './hmis/lanes.js';
@@ -21,10 +22,8 @@ import { AutoCertifyService } from './autocertify/service.js';
 // live state.
 export class Connector implements AdminBackend {
   private readonly runtimes = new Map<string, AnalyzerRuntime>();
-  /** GenX's audit file when GenX is in use (for the start-up line). */
-  private readonly genxAuditFile: string | null;
-  /** Tatva v1's audit file while the Tatva lane is in use. */
-  private tatvaAuditFile: string | null = null;
+  /** The embedded database: every log, store and the spool live here. */
+  private readonly db: Db;
   private readonly admin: AdminServer;
   private readonly auth: AuthStore;
   /** Absent when retention.days is 0 — the sweep is then switched off. */
@@ -58,11 +57,19 @@ export class Connector implements AdminBackend {
     // too while it is the only lane in the process (as before), and its own
     // hmis.genx.auditLog once HINAI is in use as well, so the two trails stay
     // apart.
-    const openAudit = (file: string | null, mod: string) =>
-      file && cfg.analyzers.length ? new HmisAudit(resolve(file), logger.child({ mod }), cfg.hmis.auditMaxBytes) : undefined;
+    // The embedded DB: one handle, shared by every store, every log and the
+    // spool. Opened here so the audit collection exists before any client does.
+    this.db = openDb(resolve(cfg.database.dir), logger.child({ mod: 'db' }), {
+      autocompactMs: Math.round(cfg.database.autocompactMinutes * 60 * 1000),
+    });
+    const hmislog = this.db.collection<HmisAuditRow>('hmislog', [{ fieldName: 'sampleId' }, { fieldName: 'ts' }, { fieldName: 'lane' }]);
+    // A lane keeps a transaction trail when its auditLog is configured (null =
+    // off, unchanged) and there is at least one analyzer to write it. Every
+    // lane's entries share `hmislog`, told apart by their `lane` tag.
+    const openAudit = (enabled: string | null, lane: Lane, mod: string): HmisAudit | undefined =>
+      enabled && cfg.analyzers.length ? new HmisAudit(hmislog, lane, logger.child({ mod })) : undefined;
     const g = cfg.hmis.genx;
     const genxLog = usesHinai ? (g.auditLog ?? null) : cfg.hmis.auditLog;
-    this.genxAuditFile = usesGenx ? genxLog : null;
 
     // One client per lane, built once and shared by every analyzer on it.
     const gateways: LaneGateways = {};
@@ -79,7 +86,7 @@ export class Connector implements AdminBackend {
         timeoutMs: cfg.hmis.timeoutMs,
         tlsRejectUnauthorized: cfg.hmis.tlsRejectUnauthorized,
         logger: logger.child({ mod: 'hmis' }),
-        audit: openAudit(cfg.hmis.auditLog, 'hmis-audit'),
+        audit: openAudit(cfg.hmis.auditLog, 'hinai', 'hmis-audit'),
       });
       if (usesHinai) gateways.hinai = hinaiClient;
     }
@@ -114,7 +121,7 @@ export class Connector implements AdminBackend {
         timeoutMs: cfg.hmis.timeoutMs,
         tlsRejectUnauthorized: cfg.hmis.tlsRejectUnauthorized,
         logger: logger.child({ mod: 'hmis-genx' }),
-        audit: openAudit(genxLog, usesHinai ? 'hmis-genx-audit' : 'hmis-audit'),
+        audit: openAudit(genxLog, 'genx', usesHinai ? 'hmis-genx-audit' : 'hmis-audit'),
       });
     } else if (usesGenx) {
       gateways.genx = new GenxHmisClient({
@@ -140,7 +147,7 @@ export class Connector implements AdminBackend {
         timeoutMs: cfg.hmis.timeoutMs,
         tlsRejectUnauthorized: cfg.hmis.tlsRejectUnauthorized,
         logger: logger.child({ mod: 'hmis-genx' }),
-        audit: openAudit(genxLog, usesHinai ? 'hmis-genx-audit' : 'hmis-audit'),
+        audit: openAudit(genxLog, 'genx', usesHinai ? 'hmis-genx-audit' : 'hmis-audit'),
         autoCertifyPath: g.autoCertifyPath,
         autoCertifyMethod: g.autoCertifyMethod,
         autoCertifyParam: g.autoCertifyParam,
@@ -153,12 +160,11 @@ export class Connector implements AdminBackend {
     const tatvaFor = usesTatva ? this.buildTatva(cfg, logger, openAudit) : null;
 
     const spoolRoot = resolve(cfg.spoolDir);
+    const historyLogDir = resolve(cfg.retention.logDir);
     for (const a of cfg.analyzers) {
-      // Wire frames go to logs/wire-<id>-YYYY-MM-DD.log beside the HMIS
-      // transaction log, so "the instrument says it sent that sample" stays
-      // answerable after a restart — for retention.logDays, after which the
-      // sweeper removes the day file.
-      const wireLogFile = resolve(cfg.retention.logDir, `wire-${a.id}.log`);
+      // Wire frames go to the `wirelog` collection, tagged with this analyzer,
+      // so "the instrument says it sent that sample" stays answerable after a
+      // restart — kept for retention.policies.wirelog days.
       // Each runtime gets the gateways of ITS lanes only.
       const own: LaneGateways = {};
       const mine = perAnalyzer.get(a.id) ?? [];
@@ -166,14 +172,21 @@ export class Connector implements AdminBackend {
         if (l === 'tatva') own.tatva = tatvaFor!(a, mine, hinaiClient);
         else own[l] = gateways[l];
       }
-      this.runtimes.set(a.id, new AnalyzerRuntime(a, own, spoolRoot, logger, wireLogFile, cfg.retention.days || 7, cfg.hmis.patientCheck !== false));
+      this.runtimes.set(
+        a.id,
+        new AnalyzerRuntime(a, own, spoolRoot, logger, this.db, cfg.retention.days || 7, cfg.hmis.patientCheck !== false, historyLogDir),
+      );
     }
 
+    // The sweep is off only when every window is 0. `days` 0 keeps the legacy
+    // meaning (whole sweep off); otherwise per-collection policies govern.
     if (cfg.retention.days > 0) {
       this.retention = new RetentionSweeper({
-        days: cfg.retention.days,
-        logDays: cfg.retention.logDays,
-        logDir: resolve(cfg.retention.logDir),
+        db: this.db,
+        policies: cfg.retention.policies,
+        fallbackDays: cfg.retention.days,
+        fallbackLogDays: cfg.retention.logDays,
+        logDir: historyLogDir,
         spoolRoot,
         intervalMs: Math.round(cfg.retention.sweepIntervalHours * 60 * 60 * 1000),
         includeSpoolPending: cfg.retention.includeSpoolPending,
@@ -241,18 +254,15 @@ export class Connector implements AdminBackend {
         // Single HINAI: the line it always was. GenX only: its log is
         // hmis.auditLog. Both lanes: each its own.
         ...(this.lanesInUse.length > 1 ? { hmisLanes: describeLanes(this.lanesInUse) } : {}),
-        hmisLog: this.lanesInUse.includes('hinai')
-          ? dayLog(this.cfg.hmis.auditLog)
-          : this.lanesInUse.includes('genx')
-            ? dayLog(this.genxAuditFile)
-            : dayLog(this.tatvaAuditFile),
-        ...(this.lanesInUse.includes('genx') && this.lanesInUse.includes('hinai') ? { hmisGenxLog: dayLog(this.genxAuditFile) } : {}),
+        // All transaction trails now share the `hmislog` collection, each row
+        // tagged with its lane; the wire frames are in `wirelog`.
+        database: this.cfg.database.dir,
+        hmisLog: 'db:hmislog',
         ...(this.lanesInUse.includes('tatva')
-          ? { hmisTatva: this.cfg.hmis.tatva.baseUrl, tatvaOrdersFrom: this.cfg.hmis.tatva.orders, hmisTatvaLog: dayLog(this.tatvaAuditFile) }
+          ? { hmisTatva: this.cfg.hmis.tatva.baseUrl, tatvaOrdersFrom: this.cfg.hmis.tatva.orders }
           : {}),
-        wireLogs: `${this.cfg.retention.logDir}/wire-<analyzer>-YYYY-MM-DD.log`,
-        retentionDays: this.cfg.retention.days || 'disabled',
-        logRetentionDays: this.cfg.retention.days ? this.cfg.retention.logDays : 'disabled',
+        wireLog: 'db:wirelog',
+        retentionDays: this.cfg.retention.days ? this.cfg.retention.policies : 'disabled',
       },
       'lab-connector started',
     );
@@ -263,6 +273,8 @@ export class Connector implements AdminBackend {
     this.autoCertifyService.stop();
     await this.admin.stop();
     for (const rt of this.runtimes.values()) await rt.stop();
+    // Flush and stop the DB last, after every writer has stopped.
+    await this.db.close();
     this.logger.info('lab-connector stopped');
   }
 
@@ -294,8 +306,8 @@ export class Connector implements AdminBackend {
     return { pending: rt.spoolPending(), failed: rt.spoolFailed() };
   }
 
-  retry(id: string, msgId: string) {
-    return this.runtimes.get(id)?.retryFailed(msgId) ?? false;
+  async retry(id: string, msgId: string): Promise<boolean> {
+    return (await this.runtimes.get(id)?.retryFailed(msgId)) ?? false;
   }
 
   clearWire(id: string) {
@@ -305,8 +317,8 @@ export class Connector implements AdminBackend {
     return true;
   }
 
-  remove(id: string, msgId: string) {
-    return this.runtimes.get(id)?.discardSpooled(msgId) ?? false;
+  async remove(id: string, msgId: string): Promise<boolean> {
+    return (await this.runtimes.get(id)?.discardSpooled(msgId)) ?? false;
   }
 
   staged(id: string) {
@@ -317,13 +329,12 @@ export class Connector implements AdminBackend {
   private buildTatva(
     cfg: AppConfig,
     logger: Logger,
-    openAudit: (file: string | null, mod: string) => HmisAudit | undefined,
+    openAudit: (enabled: string | null, lane: Lane, mod: string) => HmisAudit | undefined,
   ): (a: AppConfig['analyzers'][number], lanes: readonly Lane[], hinai: HmisClient | undefined) => HmisGateway {
     const t = cfg.hmis.tatva;
     const settings = { ...t, accessionCacheFile: t.accessionCacheFile ? resolve(t.accessionCacheFile) : null };
     const log = logger.child({ mod: 'hmis-tatva' });
-    const audit = openAudit(t.auditLog, 'hmis-tatva-audit');
-    this.tatvaAuditFile = t.auditLog ?? null;
+    const audit = openAudit(t.auditLog, 'tatva', 'hmis-tatva-audit');
     const common = { timeoutMs: cfg.hmis.timeoutMs, tlsRejectUnauthorized: cfg.hmis.tlsRejectUnauthorized, logger: log, audit };
 
     logger.info(
@@ -373,12 +384,12 @@ export class Connector implements AdminBackend {
     return this.runtimes.get(id)?.stagedFileNow(barcode) ?? Promise.resolve(false);
   }
 
-  rekey(id: string, from: string, to: string) {
-    return this.runtimes.get(id)?.stagedRekey(from, to) ?? null;
+  async rekey(id: string, from: string, to: string): Promise<string | null> {
+    return (await this.runtimes.get(id)?.stagedRekey(from, to)) ?? null;
   }
 
-  removeStaged(id: string, barcode: string) {
-    return this.runtimes.get(id)?.stagedRemove(barcode) ?? false;
+  async removeStaged(id: string, barcode: string): Promise<boolean> {
+    return (await this.runtimes.get(id)?.stagedRemove(barcode)) ?? false;
   }
 
   forceEnabled() {
@@ -397,9 +408,4 @@ export class Connector implements AdminBackend {
   force(id: string, barcode: string) {
     return this.runtimes.get(id)?.stagedForce(barcode) ?? Promise.resolve(null);
   }
-}
-
-/** ./logs/hmis.log -> "./logs/hmis-YYYY-MM-DD.log", as the start-up line shows it. */
-function dayLog(file: string | null): string {
-  return file ? file.replace(/(\.[^./\\]+)?$/, '-YYYY-MM-DD$1') : 'disabled';
 }

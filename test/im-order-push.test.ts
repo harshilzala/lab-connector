@@ -294,7 +294,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     hmis: { baseUrl: 'http://127.0.0.1:1/x', auditLog: null },
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     analyzers: [
       {
         id: 'im',
@@ -325,7 +325,7 @@ writeFileSync(
   join(dir, 'config.profile.json'),
   JSON.stringify({
     hmis: { baseUrl: 'http://127.0.0.1:1/x', auditLog: null },
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     analyzers: [{ id: 'im-live', profile: 'im', equipmentCode: 'EQ0022', equipmentId: 46150218, transport: { host: '10.11.4.231' } }],
   }),
 );
@@ -353,7 +353,7 @@ console.log('✓ the config block loads; defaults are ORM^O01, 2.3.1, to "IM"');
   const genxCfg = (equipmentServices: Record<string, string[]>, push = true) =>
     JSON.stringify({
       hmis: { api: 'genx', auditLog: null, genx: { baseUrl: 'https://genx.example', equipmentServices } },
-      spoolDir: join(dir, 'spool'),
+      spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
       analyzers: [
         {
           id: 'im',

@@ -1057,27 +1057,55 @@ const ConfigSchema = z.object({
       })
       .prefault({}),
   }).prefault({}),
-  /** Housekeeping: how long logs and unfiled spool items are kept on disk. */
+  /** The local embedded document database (V2). All logs, the order/result
+   *  stores and the store-and-forward spool live here as collections instead
+   *  of flat files — serverless, bundled into the deployment, one datafile per
+   *  collection under `dir`. See src/db/index.ts. */
+  database: z
+    .object({
+      /** Directory holding the collection datafiles (wirelog.db, spool.db …). */
+      dir: z.string().default('./data'),
+      /** How often each collection rewrites its datafile to shed tombstones. */
+      autocompactMinutes: z.number().positive().default(10),
+    })
+    .default({ dir: './data', autocompactMinutes: 10 }),
+  /** Housekeeping: how long each collection is kept before the sweeper purges
+   *  it. The evidence trail (HMIS + per-lane filing) is kept far longer than
+   *  the disposable streams (wire frames, order activity) and the spool. */
   retention: z
     .object({
-      /** Keep-window in days for unfiled spool items. 0 disables the whole
-       *  sweep (logs included). */
+      /** Per-collection keep-window in days; 0 keeps that collection forever.
+       *  The HMIS + per-lane transaction trail (`hmislog`, each row tagged with
+       *  its lane) is the 30-day evidence trail; wire frames, order activity,
+       *  the order/result stores and the spool are 7d. A collection with no
+       *  entry here falls back to `days` (spool/orders/results) or `logDays`
+       *  (the *log collections). */
+      policies: z
+        .object({
+          hmislog: z.number().int().nonnegative().default(30),
+          wirelog: z.number().int().nonnegative().default(7),
+          orderlog: z.number().int().nonnegative().default(7),
+          orders: z.number().int().nonnegative().default(7),
+          results: z.number().int().nonnegative().default(7),
+          spool: z.number().int().nonnegative().default(7),
+        })
+        .prefault({}),
+      /** Deprecated fallback for any collection missing from `policies`:
+       *  the spool/order/result keep-window. 0 disables the whole sweep. */
       days: z.number().int().nonnegative().default(7),
-      /** Keep-window in days for everything in logDir — the HMIS transaction
-       *  log, the per-analyzer wire logs and rotated PM2 output. Files whose
-       *  last write is older than this are deleted. Separate from `days` so
-       *  the evidence trail can be kept far longer than undeliverable results. */
+      /** Deprecated fallback for the *log collections missing from `policies`. */
       logDays: z.number().int().nonnegative().default(30),
       /** Swept at startup and then on this interval. */
       sweepIntervalHours: z.number().positive().default(6),
-      /** Directory holding the application and HMIS logs. */
+      /** Where the pre-V2 flat logs lived; still swept so an upgraded site's
+       *  old logs\*.log files age out after the data has moved into the DB. */
       logDir: z.string().default('./logs'),
-      /** Sweep spool/<id>/pending too. Both buckets hold results that never
-       *  reached HMIS, so either way a deletion loses one — set false to keep
-       *  undelivered work indefinitely and clear only failed/. */
+      /** Purge the spool's pending state too (not only failed). Both hold
+       *  results that never reached HMIS, so either way a purge loses one —
+       *  set false to keep undelivered work indefinitely. */
       includeSpoolPending: z.boolean().default(true),
     })
-    .default({ days: 7, logDays: 30, sweepIntervalHours: 6, logDir: './logs', includeSpoolPending: true }),
+    .prefault({}),
   admin: z
     .object({
       host: z.string().default('127.0.0.1'),
@@ -1335,7 +1363,24 @@ function stripTrailingCommas(text: string): string {
 }
 
 export function parseJsonc(text: string): unknown {
-  return JSON.parse(stripTrailingCommas(stripJsonComments(text)));
+  // Comments are blanked (not removed) so a character position in the stripped
+  // text still lines up with the original. JSON.parse reports a position; some
+  // Node/V8 builds add "(line L column C)" and some do not, so translate the
+  // position into a line ourselves and name it — an operator edits a file by
+  // line, not by character offset.
+  const stripped = stripTrailingCommas(stripJsonComments(text));
+  try {
+    return JSON.parse(stripped);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    const m = /position (\d+)/.exec(err.message);
+    if (m && !/line \d+/.test(err.message)) {
+      const pos = Number(m[1]);
+      const line = stripped.slice(0, pos).split('\n').length;
+      err.message = `${err.message} (line ${line})`;
+    }
+    throw err;
+  }
 }
 
 function applyEnvOverrides(raw: any): any {

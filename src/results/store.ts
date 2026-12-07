@@ -1,19 +1,15 @@
-import { mkdirSync, readdirSync, unlinkSync } from 'node:fs';
-import { renameSyncRetry } from '../queue/fs-retry.js';
-import { basename, join } from 'node:path';
+import type { Collection } from '../db/index.js';
 import type { Logger } from '../logger.js';
 import type { HmisResultUpload } from '../types.js';
-import { safeSpoolId } from '../queue/spool.js';
-import { FileTextCache } from '../queue/file-cache.js';
 import { normalizeBarcode } from '../mapping/mapper.js';
 import type { Lane } from '../hmis/lanes.js';
 
 // =============================================================================
 // ResultStore — the per-sample result store behind `filing.mode: "staged"`.
 //
-// This is the retired middleware's `equipment_data` table rebuilt on files.
-// That app wrote every value it received into a row keyed on sample ID + test
-// ID + machine, with no check that an order existed, and a separate pass later
+// This is the retired middleware's `equipment_data` table rebuilt. That app
+// wrote every value it received into a row keyed on sample ID + test ID +
+// machine, with no check that an order existed, and a separate pass later
 // joined those rows to whatever orders HMIS had by then. The two properties
 // the lab relied on fall out of that shape, and this store keeps both:
 //
@@ -21,13 +17,18 @@ import type { Lane } from '../hmis/lanes.js';
 //     out, and a sample run before its order was raised files when the order
 //     appears;
 //   * samples are independent — one sample with no order cannot hold up the
-//     next one, because there is no queue, only a set of files to walk.
+//     next one, because there is no queue, only a set of samples to walk.
 //
-// One JSON file per barcode under spool/<analyzer>/results/. A re-transmitted
-// message with the same values changes nothing; a rerun with a different value
-// replaces it and marks it unfiled again so the correction goes out. A
-// mistyped barcode is fixed with `rekey`, the equivalent of the old app's
-// "UPDATE equipment_data SET sample_ID = …".
+// V2: one document per barcode in the `results` collection, tagged with its
+// analyzer. Loaded into an in-memory map at startup (init) so the filing pass
+// reads synchronously; every write updates the map AND is awaited to the DB,
+// so a patient value is durable before the caller moves on — the guarantee the
+// old synchronous file write gave. The per-barcode JSON files are gone, and so
+// is the file-quarantine for a torn file: NeDB tolerates a corrupt datafile
+// line (corruptAlertThreshold, logged by src/db) and loads the rest. A
+// re-transmitted message with the same values changes nothing; a rerun with a
+// different value replaces it and marks it unfiled again so the correction
+// goes out. A mistyped barcode is fixed with `rekey`.
 // =============================================================================
 
 export interface StagedValue {
@@ -137,6 +138,12 @@ export interface StagedSample {
   /** GenX lines whose certify call failed; the sample stays in the filing
    *  pass until they succeed. */
   certifyFailed?: { genx: number[]; error: string | null; at: string | null };
+}
+
+/** A stored staged sample: the sample plus the analyzer it belongs to. */
+export interface StagedDoc extends StagedSample {
+  _id: string;
+  analyzerId: string;
 }
 
 export interface StagedCounts {
@@ -354,29 +361,32 @@ export function summarize(s: StagedSample, lanes?: readonly Lane[]): StagedSumma
 }
 
 export class ResultStore {
-  /** File text kept in memory (see FileTextCache). */
-  private readonly files_: FileTextCache;
-  /** Attempt counters not yet written: a pass that changes nothing but the
-   *  count no longer rewrites the file (14 % + 9 % of the CPU on 19 Nov 2026).
-   *  Applied on every read; written with the next real change. */
-  private readonly unsavedAttempts = new Map<string, { attempts: number; lastAttemptAt: string }>();
+  /** In-memory authoritative copy of this analyzer's samples, by canonical barcode. */
+  private readonly cache = new Map<string, StagedSample>();
+  private loaded = false;
 
   constructor(
-    private readonly dir: string,
+    private readonly col: Collection<StagedDoc>,
+    private readonly analyzerId: string,
     private readonly log: Logger,
     /** The analyzer's CURRENT HMIS lanes — see isFiled. Omitted = filedAt
      *  alone decides, as before lanes existed. */
     readonly lanes?: readonly Lane[],
-    /** How long a file read from disk is trusted before it is stat-checked
-     *  again. 0 = every read (tests that edit the files by hand). */
-    opts: { revalidateMs?: number } = {},
-  ) {
-    this.files_ = new FileTextCache(opts.revalidateMs);
-    mkdirSync(dir, { recursive: true });
+  ) {}
+
+  /** Load this analyzer's samples into memory. Call once before the store is used. */
+  async init(): Promise<void> {
+    if (this.loaded) return;
+    const rows = await this.col.find({ analyzerId: this.analyzerId });
+    for (const r of rows) {
+      const s = stripMeta(r);
+      if (s.barcode && typeof s.values === 'object') this.cache.set(s.barcode, s);
+    }
+    this.loaded = true;
   }
 
   /** Fold a message's values for one sample into the store. */
-  upsert(upload: HmisResultUpload, receivedAt = new Date().toISOString()): UpsertResult {
+  async upsert(upload: HmisResultUpload, receivedAt = new Date().toISOString()): Promise<UpsertResult> {
     const barcode = normalizeBarcode(upload.barcode);
     const existing = this.get(barcode);
     const sample: StagedSample = existing ?? {
@@ -458,23 +468,18 @@ export class ResultStore {
       // A new value re-opens the sample: the last error described a state
       // that no longer holds.
       if (changed.length) sample.lastError = null;
-      this.write(sample);
+      await this.write(sample);
     }
     return { sample, changed, unchanged };
   }
 
   get(barcode: string): StagedSample | null {
-    return this.read(this.pathOf(barcode));
+    return this.cache.get(normalizeBarcode(barcode)) ?? null;
   }
 
   /** Every sample, newest activity first. */
   list(): StagedSample[] {
-    const out: StagedSample[] = [];
-    for (const f of this.files()) {
-      const s = this.read(join(this.dir, f));
-      if (s) out.push(s);
-    }
-    return out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+    return [...this.cache.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
   }
 
   summaries(): StagedSummary[] {
@@ -540,7 +545,7 @@ export class ResultStore {
     };
   }
 
-  markFiled(
+  async markFiled(
     barcode: string,
     filed: Array<{ testCode: string; identifier: string; labResultId: number | null; lineCodes?: string[]; migrated?: boolean }>,
     at = new Date().toISOString(),
@@ -548,7 +553,7 @@ export class ResultStore {
     lane?: Lane,
     /** The values as uploaded; a value changed since is left pending. */
     expect?: UploadSnapshot,
-  ): void {
+  ): Promise<void> {
     const s = this.get(barcode);
     if (!s) return;
     for (const f of filed) {
@@ -567,7 +572,7 @@ export class ResultStore {
     }
     s.lastError = null;
     s.updatedAt = at;
-    this.write(s);
+    await this.write(s);
   }
 
   /**
@@ -576,14 +581,14 @@ export class ResultStore {
    * the operator. The top-level identifier / labResultId follow the first
    * lane, for tracing.
    */
-  markLaneFiled(
+  async markLaneFiled(
     barcode: string,
     lane: Lane,
     filed: FiledValue[],
     all: readonly Lane[],
     at = new Date().toISOString(),
     opts: { skipped?: 'operator'; expect?: UploadSnapshot } = {},
-  ): void {
+  ): Promise<void> {
     const s = this.get(barcode);
     if (!s) return;
     for (const f of filed) {
@@ -603,7 +608,7 @@ export class ResultStore {
       }
     }
     s.updatedAt = at;
-    this.write(s);
+    await this.write(s);
   }
 
   /**
@@ -612,7 +617,7 @@ export class ResultStore {
    * the filer can pace the retries. A value replaced since the upload is not
    * touched: the new value has not been refused.
    */
-  markRefused(barcode: string, lane: Lane, testCodes: string[], at = new Date().toISOString(), expect?: UploadSnapshot): void {
+  async markRefused(barcode: string, lane: Lane, testCodes: string[], at = new Date().toISOString(), expect?: UploadSnapshot): Promise<void> {
     const s = this.get(barcode);
     if (!s || !testCodes.length) return;
     let changed = false;
@@ -635,7 +640,7 @@ export class ResultStore {
     }
     if (!changed) return;
     s.updatedAt = at;
-    this.write(s);
+    await this.write(s);
   }
 
   /**
@@ -645,7 +650,7 @@ export class ResultStore {
    * its filedAt, so every reader (summaries, waiting(), the filing pass, the
    * sweep) agrees without re-posting it anywhere.
    */
-  settleLanes(): number {
+  async settleLanes(): Promise<number> {
     const lanes = this.lanes;
     if (!lanes?.length) return 0;
     let settled = 0;
@@ -667,7 +672,7 @@ export class ResultStore {
       if (done && (isLaneHold(s.lastError) || isPatientHold(s.lastError) || /^no order row yet/.test(s.lastError ?? ''))) {
         s.lastError = null;
       }
-      this.write(s);
+      await this.write(s);
     }
     if (settled) {
       this.log.info({ values: settled, lanes }, 'values owed only to an HMIS lane no longer in use are complete');
@@ -676,7 +681,7 @@ export class ResultStore {
   }
 
   /** GenX line certified: remembered so it is never certified twice. */
-  markCertified(barcode: string, lineId: number, at = new Date().toISOString()): void {
+  async markCertified(barcode: string, lineId: number, at = new Date().toISOString()): Promise<void> {
     const s = this.get(barcode);
     if (!s) return;
     const done = new Set(s.certified?.genx ?? []);
@@ -687,20 +692,20 @@ export class ResultStore {
       s.certifyFailed = left.length ? { ...s.certifyFailed, genx: left } : undefined;
     }
     s.updatedAt = at;
-    this.write(s);
+    await this.write(s);
   }
 
   /** GenX certify failed: kept so the next pass tries the line again. */
-  recordCertifyFailure(barcode: string, lineId: number, error: string, at = new Date().toISOString()): void {
+  async recordCertifyFailure(barcode: string, lineId: number, error: string, at = new Date().toISOString()): Promise<void> {
     const s = this.get(barcode);
     if (!s) return;
     const lines = new Set(s.certifyFailed?.genx ?? []);
     lines.add(lineId);
     s.certifyFailed = { genx: [...lines], error, at };
-    this.write(s);
+    await this.write(s);
   }
 
-  markDropped(barcode: string, codes: string[], reason: 'ignored' | 'void'): void {
+  async markDropped(barcode: string, codes: string[], reason: 'ignored' | 'void'): Promise<void> {
     if (codes.length === 0) return;
     const s = this.get(barcode);
     if (!s) return;
@@ -708,23 +713,24 @@ export class ResultStore {
       const v = s.values[c];
       if (v && v.filedAt === null) v.dropped = reason;
     }
-    this.write(s);
+    await this.write(s);
   }
 
-  recordAttempt(barcode: string, outcome: { error: string | null; checkedHmis?: boolean }, at = new Date().toISOString()): void {
+  async recordAttempt(barcode: string, outcome: { error: string | null; checkedHmis?: boolean }, at = new Date().toISOString()): Promise<void> {
     const s = this.get(barcode);
     if (!s) return;
     s.attempts += 1;
     s.lastAttemptAt = at;
     if (s.lastError === outcome.error && !outcome.checkedHmis) {
       // Nothing that filing decisions read has changed (lastCheckedAt drives the
-      // re-check interval and is always written): keep the count in memory.
-      this.unsavedAttempts.set(this.pathOf(barcode), { attempts: s.attempts, lastAttemptAt: at });
+      // re-check interval and is always persisted). The in-memory sample already
+      // holds the bumped count — it will be written with the next real change —
+      // so skip the DB write, which saved 14 %+9 % of the CPU on 19 Nov 2026.
       return;
     }
     s.lastError = outcome.error;
     if (outcome.checkedHmis) s.lastCheckedAt = at;
-    this.write(s);
+    await this.write(s);
   }
 
   /**
@@ -734,7 +740,7 @@ export class ResultStore {
    * the old barcode had somehow filed), and merged over whatever the target
    * already holds. Returns null when `from` does not exist.
    */
-  rekey(from: string, to: string, at = new Date().toISOString(), by: 'operator' | 'completion' = 'operator'): StagedSample | null {
+  async rekey(from: string, to: string, at = new Date().toISOString(), by: 'operator' | 'completion' = 'operator'): Promise<StagedSample | null> {
     const src = this.get(from);
     const target = normalizeBarcode(to);
     if (!src || !target) return null;
@@ -758,8 +764,8 @@ export class ResultStore {
     dst.lastCheckedAt = null; // ask HMIS afresh under the new barcode
     dst.updatedAt = at;
     dst.raw = src.raw ?? dst.raw;
-    this.write(dst);
-    this.remove(src.barcode);
+    await this.write(dst);
+    await this.remove(src.barcode);
     this.log.warn(
       { from: src.barcode, to: target, values: Object.keys(src.values).length, by },
       by === 'operator'
@@ -769,16 +775,11 @@ export class ResultStore {
     return dst;
   }
 
-  remove(barcode: string): boolean {
-    const path = this.pathOf(barcode);
-    this.files_.forget(path);
-    this.unsavedAttempts.delete(path);
-    try {
-      unlinkSync(path);
-      return true;
-    } catch {
-      return false;
-    }
+  async remove(barcode: string): Promise<boolean> {
+    const key = normalizeBarcode(barcode);
+    const existed = this.cache.delete(key);
+    await this.col.remove({ _id: this.docId(key) }, {});
+    return existed;
   }
 
   /**
@@ -786,7 +787,7 @@ export class ResultStore {
    * at warn with its barcode — this line is all that survives), and a fully
    * filed one is dropped quietly after `filedDays`.
    */
-  sweep(unfiledDays: number, filedDays: number, now = Date.now()): { discarded: number; cleared: number } {
+  async sweep(unfiledDays: number, filedDays: number, now = Date.now()): Promise<{ discarded: number; cleared: number }> {
     const DAY = 24 * 60 * 60 * 1000;
     let discarded = 0;
     let cleared = 0;
@@ -794,7 +795,7 @@ export class ResultStore {
       const sum = summarize(s, this.lanes);
       if (sum.complete) {
         if (now - Date.parse(s.updatedAt) >= filedDays * DAY) {
-          this.remove(s.barcode);
+          await this.remove(s.barcode);
           cleared++;
         }
         continue;
@@ -804,7 +805,7 @@ export class ResultStore {
           { barcode: s.barcode, waiting: sum.waitingCodes, filed: sum.filed, days: unfiledDays, since: s.firstReceivedAt },
           'discarding staged results that never found an order row within the retention window',
         );
-        this.remove(s.barcode);
+        await this.remove(s.barcode);
         discarded++;
       }
     }
@@ -812,84 +813,25 @@ export class ResultStore {
   }
 
   // ---------------------------------------------------------------------------
-  private pathOf(barcode: string): string {
-    return join(this.dir, `${safeSpoolId(normalizeBarcode(barcode))}.json`);
+  private docId(barcode: string): string {
+    return `${this.analyzerId}:${barcode}`;
   }
 
-  private files(): string[] {
-    try {
-      // Only this directory's own .json files; quarantined ones live in
-      // corrupt/ and carry a timestamp suffix, so both are skipped here.
-      return readdirSync(this.dir).filter((f) => f.endsWith('.json'));
-    } catch {
-      return [];
-    }
+  /** Update the in-memory sample and write it through to the DB, awaited so a
+   *  patient value is durable before the caller moves on. A torn datafile line
+   *  from an unclean shutdown is tolerated by NeDB (corruptAlertThreshold) and
+   *  the rest loads — the file-quarantine this used to need is gone. */
+  private async write(s: StagedSample): Promise<void> {
+    this.cache.set(s.barcode, s);
+    const _id = this.docId(s.barcode);
+    await this.col.update({ _id }, { _id, analyzerId: this.analyzerId, ...s }, { upsert: true });
   }
+}
 
-  /**
-   * Read one staged sample, and QUARANTINE the file if it cannot be read.
-   *
-   * A staged file holds patient values that have not reached HMIS yet, so a
-   * file that will not parse is lost work — and it used to vanish in silence:
-   * this method returned null, list() skipped it, and the sample simply was
-   * not there. Seven such files were found on the Prahlad Nagar BC-5150 on
-   * 23 Sep 2026, every one 8 KB of NUL bytes and every one stamped 20 Sep
-   * 13:05, the signature of an unclean shutdown losing the data blocks of
-   * recently written files. (The writer is not at fault: write() goes to a
-   * temp file and renames.) Nothing was lost to HMIS that time — all five
-   * real barcodes had already filed — but nothing in the logs said so either.
-   *
-   * So: move the file to <dir>/corrupt/ and say which sample it was. Moving
-   * it means the warning is not repeated on every pass, list() stops walking
-   * over it, and the file is still on disk for anyone who wants to look. A
-   * sample whose values never reached HMIS can then be re-run or forced from
-   * the console; one that already filed costs nothing.
-   */
-  private read(path: string): StagedSample | null {
-    const raw = this.files_.read(path);
-    if (raw === null) {
-      this.unsavedAttempts.delete(path);
-      return null; // gone between readdir and here — nothing to quarantine
-    }
-    try {
-      const s = JSON.parse(raw) as StagedSample;
-      if (!s || typeof s.barcode !== 'string' || typeof s.values !== 'object') {
-        this.quarantine(path, 'staged result file is not a staged sample');
-        return null;
-      }
-      const unsaved = this.unsavedAttempts.get(path);
-      if (unsaved && unsaved.attempts > (s.attempts ?? 0)) {
-        s.attempts = unsaved.attempts;
-        s.lastAttemptAt = unsaved.lastAttemptAt;
-      }
-      return s;
-    } catch (err) {
-      this.quarantine(path, err instanceof Error ? err.message : String(err));
-      return null;
-    }
-  }
-
-  /** Move an unreadable staged file aside, once, and name it in the log. */
-  private quarantine(path: string, why: string): void {
-    const dir = join(this.dir, 'corrupt');
-    const dst = join(dir, `${basename(path)}.${Date.now()}`);
-    this.files_.forget(path);
-    this.unsavedAttempts.delete(path);
-    try {
-      mkdirSync(dir, { recursive: true });
-      renameSyncRetry(path, dst);
-    } catch {
-      // Could not move it — still worth the warning; the next pass retries.
-    }
-    this.log.warn(
-      { file: basename(path), movedTo: dst, reason: why },
-      'staged results for this sample could not be read and were moved aside — if they never reached HMIS the sample must be re-run or forced',
-    );
-  }
-
-  private write(s: StagedSample): void {
-    const path = this.pathOf(s.barcode);
-    this.files_.write(path, JSON.stringify(s));
-    this.unsavedAttempts.delete(path);
-  }
+/** Drop the DB-only fields, leaving a plain StagedSample. */
+function stripMeta(row: StagedDoc): StagedSample {
+  const { _id, analyzerId, ...sample } = row;
+  void _id;
+  void analyzerId;
+  return sample;
 }

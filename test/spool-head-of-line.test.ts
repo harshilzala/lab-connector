@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SpoolQueue } from '../src/queue/spool.js';
+import { openDb } from '../src/db/index.js';
 import { HmisUnavailableError } from '../src/hmis/client.js';
 
 // =============================================================================
@@ -33,10 +34,10 @@ const settle = () => new Promise<void>((r) => setTimeout(r, 50));
 console.log('\n[1] An item nobody can file does not block the items behind it');
 {
   const dir = mkdtempSync(join(tmpdir(), 'spool-hol-'));
-  const q = new SpoolQueue<{ barcode: string }>(dir, quiet);
-  q.enqueue({ barcode: 'G2905' }, '1-control');
-  q.enqueue({ barcode: 'SF2609190018' }, '2-patient');
-  q.enqueue({ barcode: 'SF2609190029' }, '3-patient');
+  const q = new SpoolQueue<{ barcode: string }>(openDb(null, quiet).collection('spool'), 'test', dir, quiet);
+  await q.enqueue({ barcode: 'G2905' }, '1-control');
+  await q.enqueue({ barcode: 'SF2609190018' }, '2-patient');
+  await q.enqueue({ barcode: 'SF2609190029' }, '3-patient');
   const delivered: string[] = [];
   q.start(async (p) => {
     if (p.barcode === 'G2905') throw new Error(`no order rows matched barcode ${p.barcode} — nothing to file`);
@@ -55,9 +56,9 @@ console.log('\n[1] An item nobody can file does not block the items behind it');
 console.log('\n[2] A gateway outage still ends the pass — nothing behind it is tried');
 {
   const dir = mkdtempSync(join(tmpdir(), 'spool-hol-'));
-  const q = new SpoolQueue<{ barcode: string }>(dir, quiet);
-  q.enqueue({ barcode: 'SF2609190014' }, '1-first');
-  q.enqueue({ barcode: 'SF2609190017' }, '2-second');
+  const q = new SpoolQueue<{ barcode: string }>(openDb(null, quiet).collection('spool'), 'test', dir, quiet);
+  await q.enqueue({ barcode: 'SF2609190014' }, '1-first');
+  await q.enqueue({ barcode: 'SF2609190017' }, '2-second');
   let attempted = 0;
   q.start(async () => {
     attempted++;

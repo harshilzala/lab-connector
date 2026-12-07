@@ -261,7 +261,7 @@ export class StagedFiler {
       // Complete, but still labelled with a hold or a wait from before (a
       // lane dropped from config, C3): the label no longer holds.
       if (sample.lastError && (isLaneHold(sample.lastError) || isPatientHold(sample.lastError) || sample.lastError.startsWith('no order row yet'))) {
-        store.recordAttempt(barcode, { error: null });
+        await store.recordAttempt(barcode, { error: null });
       }
       return 'nothing';
     }
@@ -288,7 +288,7 @@ export class StagedFiler {
           'holding this sample — the other instrument on this tube has not reported yet',
         );
       }
-      store.recordAttempt(barcode, { error: pairing.reason });
+      await store.recordAttempt(barcode, { error: pairing.reason });
       return 'held';
     }
     if (pairing.expired && wasHeld(sample.lastError)) {
@@ -319,12 +319,12 @@ export class StagedFiler {
             liveLookupUsed = true;
           }
           if (fullRows.length > 0) {
-            const moved = store.rekey(barcode, full, new Date().toISOString(), 'completion');
+            const moved = await store.rekey(barcode, full, new Date().toISOString(), 'completion');
             if (moved) return this.fileOne(moved, reason, forced);
           } else if (liveLookupUsed) {
             // Spend this pass's live lookup on the full barcode, not the short
             // one — HMIS never has an order under "SF0054".
-            store.recordAttempt(barcode, { error: `no order under ${full} yet (from short id ${barcode})`, checkedHmis: true });
+            await store.recordAttempt(barcode, { error: `no order under ${full} yet (from short id ${barcode})`, checkedHmis: true });
             return 'waiting';
           }
         }
@@ -348,11 +348,11 @@ export class StagedFiler {
 
       // Values that will never file, whatever the order says.
       if (joined.ignored.length) {
-        store.markDropped(barcode, joined.ignored, 'ignored');
+        await store.markDropped(barcode, joined.ignored, 'ignored');
         log.debug({ barcode, ignored: joined.ignored }, 'codes not interfaced to HMIS dropped — not filed, not retried');
       }
       if (joined.voided.length) {
-        store.markDropped(barcode, joined.voided, 'void');
+        await store.markDropped(barcode, joined.voided, 'void');
         log.warn({ barcode, voided: joined.voided }, 'analyzer reported no value for these assays — not filed; the rerun will file');
       }
       if (joined.rounded.length) {
@@ -387,17 +387,17 @@ export class StagedFiler {
         try {
           res = await this.deps.postResults(joined.rows);
         } catch (err) {
-          if (err instanceof HmisRefusedError) this.recordRefused(store, barcode, this.deps.lane, joined, err.refused, snapshotOf(sample));
+          if (err instanceof HmisRefusedError) await this.recordRefused(store, barcode, this.deps.lane, joined, err.refused, snapshotOf(sample));
           throw err;
         }
-        this.recordRefused(store, barcode, this.deps.lane, joined, res.unmatched, snapshotOf(sample));
+        await this.recordRefused(store, barcode, this.deps.lane, joined, res.unmatched, snapshotOf(sample));
         // GenX: only what it placed is filed (D2), each with its line's code
         // list (D1). HINAI never reports `unmatched`: its rows go as before. A
         // value replaced while the post was in flight stays pending (D6).
         // Tatva v1 posting for the HINAI lane answers `unmatched` the same
         // way, so whenever the gateway names unplaced codes they stay pending.
         const filed = this.genxRows(this.deps.lane) || res.unmatched?.length ? genxFiled(joined.filedCodes, rows, res.unmatched) : joined.filedCodes;
-        store.markFiled(barcode, filed as typeof joined.filedCodes, undefined, this.deps.lane, snapshotOf(sample));
+        await store.markFiled(barcode, filed as typeof joined.filedCodes, undefined, this.deps.lane, snapshotOf(sample));
         log.info(
           { barcode, filed: res.filed, sent: joined.rows.length, stillWaiting: joined.unmatched, message: res.message, reason },
           'results filed to HMIS',
@@ -421,7 +421,7 @@ export class StagedFiler {
 
       const after = summarize(store.get(barcode) ?? sample, store.lanes);
       if (after.waiting === 0) {
-        store.recordAttempt(barcode, { error: null, checkedHmis: checked });
+        await store.recordAttempt(barcode, { error: null, checkedHmis: checked });
         return joined.rows.length > 0 ? 'filed' : 'nothing';
       }
 
@@ -439,11 +439,11 @@ export class StagedFiler {
           'results waiting for their HMIS order — will file when the order appears',
         );
       }
-      store.recordAttempt(barcode, { error: why, checkedHmis: checked });
+      await store.recordAttempt(barcode, { error: why, checkedHmis: checked });
       return joined.rows.length > 0 ? 'partial' : 'waiting';
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      store.recordAttempt(barcode, { error: message });
+      await store.recordAttempt(barcode, { error: message });
       log.warn({ barcode, err: message, reason }, 'filing failed for this sample — will retry on the next pass');
       return 'error';
     }
@@ -569,7 +569,9 @@ export class StagedFiler {
       const mismatch = this.deps.patientMismatch?.(barcode) ?? null;
       if (!mismatch) return null;
       if ((store.get(barcode) ?? sample).lastError !== mismatch) log.warn({ barcode, reason }, mismatch);
-      store.recordAttempt(barcode, { error: mismatch, checkedHmis: checked });
+      // Fire-and-forget: this closure is synchronous, and recording an attempt
+      // is non-critical bookkeeping (the mismatch is re-derived every pass).
+      void store.recordAttempt(barcode, { error: mismatch, checkedHmis: checked });
       return 'held';
     };
     const held0 = mismatchHold();
@@ -588,7 +590,7 @@ export class StagedFiler {
     if (present.length === 0) {
       if (unknown.length) {
         const message = unknown.map((l) => errors.get(l) ?? downNote(l)).join('; ');
-        store.recordAttempt(barcode, { error: message, checkedHmis: checked });
+        await store.recordAttempt(barcode, { error: message, checkedHmis: checked });
         log.warn({ barcode, err: message, reason }, 'filing failed for this sample — an HMIS lane could not be asked; will retry on the next pass');
         return 'error';
       }
@@ -599,7 +601,7 @@ export class StagedFiler {
           'results waiting for their HMIS order — will file when the order appears',
         );
       }
-      store.recordAttempt(barcode, { error: why, checkedHmis: checked });
+      await store.recordAttempt(barcode, { error: why, checkedHmis: checked });
       return 'waiting';
     }
     if (missing.length || unknown.length) {
@@ -634,9 +636,9 @@ export class StagedFiler {
       // Dropped codes are a property of the code, not the lane: noted once.
       if (!notedDrops) {
         notedDrops = true;
-        if (joined.ignored.length) store.markDropped(barcode, joined.ignored, 'ignored');
+        if (joined.ignored.length) await store.markDropped(barcode, joined.ignored, 'ignored');
         if (joined.voided.length) {
-          store.markDropped(barcode, joined.voided, 'void');
+          await store.markDropped(barcode, joined.voided, 'void');
           log.warn({ barcode, voided: joined.voided }, 'analyzer reported no value for these assays — not filed; the rerun will file');
         }
       }
@@ -676,7 +678,7 @@ export class StagedFiler {
           // A verdict on these values, not an outage: the lane is fine, the
           // values wait for the recheck cadence (see holdRefused).
           this.laneFailures.set(lane, 0);
-          this.recordRefused(store, barcode, lane, joined, err.refused, snapshot);
+          await this.recordRefused(store, barcode, lane, joined, err.refused, snapshot);
         } else {
           this.laneFailed(lane);
         }
@@ -688,8 +690,8 @@ export class StagedFiler {
         continue;
       }
       const filed = this.genxRows(lane) || res.unmatched?.length ? genxFiled(joined.filedCodes, laneRows, res.unmatched) : joined.filedCodes;
-      store.markLaneFiled(barcode, lane, filed, names, undefined, { expect: snapshot });
-      this.recordRefused(store, barcode, lane, joined, res.unmatched, snapshot);
+      await store.markLaneFiled(barcode, lane, filed, names, undefined, { expect: snapshot });
+      await this.recordRefused(store, barcode, lane, joined, res.unmatched, snapshot);
       filedAny = true;
       log.info(
         { barcode, lane, filed: res.filed, sent: joined.rows.length, stillWaiting: joined.unmatched, unplaced: res.unmatched?.length ? res.unmatched : undefined, message: res.message, reason },
@@ -734,7 +736,7 @@ export class StagedFiler {
           .results.map((r) => r.testCode)
           .filter((code) => !laneRows.length || !(this.deps.hasRowFor?.(laneRows, code) ?? false));
         if (!codes.length) continue;
-        store.markLaneFiled(barcode, lane, codes.map((testCode) => ({ testCode, identifier: null, labResultId: null })), names, undefined, { skipped: 'operator' });
+        await store.markLaneFiled(barcode, lane, codes.map((testCode) => ({ testCode, identifier: null, labResultId: null })), names, undefined, { skipped: 'operator' });
         log.warn(
           { barcode, lane, values: codes, tubeInLane: has(lane) },
           has(lane)
@@ -747,11 +749,11 @@ export class StagedFiler {
     const after = summarize(store.get(barcode) ?? sample, store.lanes);
     if (errors.size) {
       const message = [...errors.values()].join('; ');
-      store.recordAttempt(barcode, { error: message, checkedHmis: checked });
+      await store.recordAttempt(barcode, { error: message, checkedHmis: checked });
       return 'error';
     }
     if (after.waiting === 0) {
-      store.recordAttempt(barcode, { error: null, checkedHmis: checked });
+      await store.recordAttempt(barcode, { error: null, checkedHmis: checked });
       return filedAny ? 'filed' : 'nothing';
     }
     const now = store.get(barcode) ?? sample;
@@ -769,7 +771,7 @@ export class StagedFiler {
         'results waiting for their HMIS order — will file when the order appears',
       );
     }
-    store.recordAttempt(barcode, { error: why || null, checkedHmis: checked });
+    await store.recordAttempt(barcode, { error: why || null, checkedHmis: checked });
     return filedAny ? 'partial' : 'waiting';
   }
 
@@ -834,10 +836,10 @@ export class StagedFiler {
       if (!ready) continue;
       try {
         await certify(lineId, barcode);
-        store.markCertified(barcode, lineId);
+        await store.markCertified(barcode, lineId);
         log.info({ barcode, lineId }, 'GenX result line certified — every value of it is filed in GenX');
       } catch (err) {
-        store.recordCertifyFailure(barcode, lineId, errText(err));
+        await store.recordCertifyFailure(barcode, lineId, errText(err));
         log.warn({ barcode, lineId, err: errText(err) }, 'GenX certify failed — the values stay filed; tried again on the next pass');
       }
     }
@@ -910,12 +912,12 @@ export class StagedFiler {
 
   /** Record what the lane refused: from the answer's `unmatched`, or from a
    *  refusal error (nothing filed at all). */
-  private recordRefused(store: ResultStore, barcode: string, lane: Lane | undefined, joined: JoinResult, refusedCodes: string[] | undefined, expect?: UploadSnapshot): void {
+  private async recordRefused(store: ResultStore, barcode: string, lane: Lane | undefined, joined: JoinResult, refusedCodes: string[] | undefined, expect?: UploadSnapshot): Promise<void> {
     if (!lane || !refusedCodes?.length) return;
     const refused = new Set(refusedCodes.map(codeOf));
     const codes = joined.filedCodes.filter((f) => refused.has(codeOf(f.identifier))).map((f) => f.testCode);
     if (!codes.length) return;
-    store.markRefused(barcode, lane, codes, undefined, expect);
+    await store.markRefused(barcode, lane, codes, undefined, expect);
     this.deps.log.warn(
       { barcode, lane, refused: codes, retryEveryMs: this.deps.refusedRetryMs ?? this.deps.recheckMs },
       `${laneLabel(lane)} refused these values — not re-sent on every pass; retried at the recheck cadence`,

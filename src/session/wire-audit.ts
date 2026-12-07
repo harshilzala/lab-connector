@@ -1,11 +1,9 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
+import type { Collection } from '../db/index.js';
 import type { Logger } from '../logger.js';
-import { DailyLogFile } from '../maintenance/daily-log.js';
 import type { WireLogEntry } from './orchestrator.js';
 
 // =============================================================================
-// Analyzer wire log — one JSON line per frame that crossed the serial/TCP link.
+// Analyzer wire log — one row per frame that crossed the serial/TCP link.
 //
 // The dashboard's wire panel is a 200-frame ring buffer held in memory, which
 // makes it useless as evidence: it is wiped by every restart and, on a busy
@@ -13,73 +11,64 @@ import type { WireLogEntry } from './orchestrator.js';
 // it sent that sample, where did it go?", the answer has to come from something
 // durable — otherwise the only honest reply is that we no longer know.
 //
-// So every frame is also appended here, per analyzer, next to the HMIS
-// transaction log. Between the two, a sample can be traced the whole way:
-//   logs\wire-cancer-bc6000-2026-09-07.log   what the instrument said that day
-//   logs\hmis-2026-09-07.log                 what we then did with it
+// V2: every frame is appended to the `wirelog` collection in the embedded DB
+// (src/db), tagged with its analyzer, instead of to logs\wire-<id>-*.log. The
+// retention sweeper purges rows older than `retention.policies.wirelog` days.
+// A sample can still be traced the whole way — the wire log says what the
+// instrument sent, the HMIS log (`hmislog`) says what we then did with it.
 //
-// Line-delimited JSON, one file per analyzer PER DAY (see DailyLogFile), kept
-// for `retention.logDays` and then removed by the retention sweeper. Nothing
-// is dropped before that: a day that outgrows maxBytes continues in a new
-// part, it is not overwritten.
+// Writes are FIRE-AND-FORGET: a logging fault must never break the link it is
+// observing, exactly as the old appendFileSync path swallowed its errors.
 // =============================================================================
 
+/** A single frame is bounded; a runaway one must not bloat the datafile. */
+const MAX_FIELD_CHARS = 8000;
+
+/** A stored frame: the wire entry plus the analyzer it belongs to. */
+export interface WireLogRow extends WireLogEntry {
+  analyzerId: string;
+}
+
 export class WireAudit {
-  private readonly file: DailyLogFile;
+  constructor(
+    private readonly col: Collection<WireLogRow>,
+    private readonly analyzerId: string,
+    private readonly logger: Logger,
+  ) {}
 
-  constructor(private readonly base: string, logger: Logger, maxBytes = 10 * 1024 * 1024) {
-    this.file = new DailyLogFile(base, logger, maxBytes);
-  }
-
-  /** The file the next frame lands in — e.g. logs\wire-cancer-abl9-2026-09-07.log */
-  currentPath(): string {
-    return this.file.currentPath();
+  /** A label for the console/start-up line, in place of the old file path. */
+  label(): string {
+    return `db:wirelog/${this.analyzerId}`;
   }
 
   /**
-   * The last `limit` frames already on disk, oldest first — so the console's
-   * Wire log tab is not empty after every restart. Reads the two most recently
-   * written day files (today and the day before, or today's numbered parts).
-   * Unreadable lines are skipped; a missing log is an empty list.
+   * The last `limit` frames for this analyzer, oldest first — so the console's
+   * Wire log tab is not empty after a restart. Unreadable store = empty list.
    */
-  recent(limit: number): WireLogEntry[] {
-    const base = this.base;
-    const dir = dirname(base);
-    const ext = extname(base);
-    const stem = basename(base, ext);
+  async recent(limit: number): Promise<WireLogEntry[]> {
     try {
-      const files = readdirSync(dir)
-        .filter((f) => f.startsWith(stem + '-') && f.endsWith(ext) && /-\d{4}-\d{2}-\d{2}/.test(f.slice(stem.length)))
-        .map((f) => ({ f: join(dir, f), t: statSync(join(dir, f)).mtimeMs }))
-        .sort((a, b) => a.t - b.t)
-        .slice(-2);
-      const out: WireLogEntry[] = [];
-      for (const { f } of files) {
-        for (const line of readFileSync(f, 'utf8').split('\n')) {
-          if (!line.trim()) continue;
-          try {
-            const e = JSON.parse(line) as WireLogEntry;
-            if (e && e.at && e.direction) out.push(e);
-          } catch {
-            /* a torn last line — skip it */
-          }
-        }
-      }
-      return out.slice(-limit);
+      const rows = await this.col.find(
+        { analyzerId: this.analyzerId },
+        { sort: { at: -1 }, limit, projection: { _id: 0, analyzerId: 0 } },
+      );
+      return rows.reverse();
     } catch {
       return [];
     }
   }
 
   record(entry: WireLogEntry): void {
-    // A logging fault must never break the link it is observing; DailyLogFile
-    // swallows write errors and reports them on the application log.
-    this.file.append(JSON.stringify(entry, truncate));
+    // Truncate overlong strings with the same rule the file log used, then
+    // store a plain object. Fire-and-forget; a write fault is logged, not thrown.
+    const row = JSON.parse(JSON.stringify({ ...entry, analyzerId: this.analyzerId }, truncate)) as WireLogRow;
+    void this.col.insert(row).catch((err: unknown) => {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'could not write a wire-log row',
+      );
+    });
   }
 }
-
-/** A single frame is bounded; a runaway one must not make the line unreadable. */
-const MAX_FIELD_CHARS = 8000;
 
 function truncate(_key: string, value: unknown): unknown {
   if (typeof value === 'string' && value.length > MAX_FIELD_CHARS) {

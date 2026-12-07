@@ -1,8 +1,9 @@
-import { resolve, join } from 'node:path';
+import { resolve } from 'node:path';
 import { loadConfig } from '../src/config.js';
-import { ResultStore } from '../src/results/store.js';
+import { ResultStore, type StagedDoc } from '../src/results/store.js';
 import { importFiledFromAudit } from '../src/results/import-audit.js';
 import { DailyLogFile } from '../src/maintenance/daily-log.js';
+import { openDb } from '../src/db/index.js';
 import { assayKey } from '../src/codec/astm/records.js';
 
 // Restore the samples a staged analyzer filed BEFORE it was switched to
@@ -14,8 +15,10 @@ import { assayKey } from '../src/codec/astm/records.js';
 //   npm run import:filed -- --analyzer vitros-eciq
 //   npm run import:filed -- --config ./config.json
 //
-// Safe to run while the service is up: it only adds values the store does not
-// hold, one atomic file write per sample. Safe to run twice.
+// STOP THE SERVICE FIRST (V2): the staged store is now in the embedded DB,
+// which is single-writer — two processes must not open it at once. It only
+// adds values the store does not already hold, so it is still safe to run
+// twice.
 
 const args = new Map<string, string>();
 for (let i = 2; i < process.argv.length; i++) {
@@ -39,7 +42,7 @@ if (files.length === 0) {
   process.exit(1);
 }
 const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-const spoolRoot = resolve(cfg.spoolDir);
+const db = openDb(resolve(cfg.database.dir), log);
 
 const log = {
   child: () => log,
@@ -66,8 +69,10 @@ for (const a of cfg.analyzers) {
   }
   ran++;
   console.log(`${a.id} (${[a.equipmentCode, ...a.extraEquipmentCodes].join(', ')}) — uploads since ${since.toISOString()} in ${files.length} log file(s)`);
-  const report = importFiledFromAudit({
-    store: new ResultStore(join(spoolRoot, a.id, 'results'), log),
+  const store = new ResultStore(db.collection<StagedDoc>('results'), a.id, log);
+  await store.init();
+  const report = await importFiledFromAudit({
+    store,
     files,
     eqCodes: [a.equipmentCode, ...a.extraEquipmentCodes],
     equipmentId: a.equipmentId ?? null,
@@ -81,6 +86,7 @@ for (const a of cfg.analyzers) {
       `${report.skipped} already held`,
   );
 }
+await db.close();
 if (!ran) {
   console.error(only ? `no staged analyzer with id "${only}"` : 'no staged analyzer in config.json');
   process.exit(1);

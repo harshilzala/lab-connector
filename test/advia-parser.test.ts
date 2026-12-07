@@ -14,7 +14,9 @@ import { logger } from '../src/logger.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = readFileSync(join(here, 'fixtures', 'advia-2120i-sample.txt'), 'latin1');
-const lines = fixture.split(/\r\n/);
+// Tolerant of either line ending: the instrument sends CRLF, but a committed
+// capture is normalized to LF on many checkouts (no .gitattributes pins it).
+const lines = fixture.split(/\r?\n/);
 
 // ---- 1) pure parser on the first record ------------------------------------
 const headerIdx = lines.findIndex(isAdviaHeader);

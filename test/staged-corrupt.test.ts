@@ -1,101 +1,68 @@
-import assert from 'node:assert';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ResultStore } from '../src/results/store.js';
+import { openDb } from '../src/db/index.js';
+import { ResultStore, type StagedDoc } from '../src/results/store.js';
 import type { HmisResultUpload } from '../src/types.js';
 
 // =============================================================================
-// A staged result file that will not parse must be SEEN, not skipped.
+// A torn datafile line must not cost healthy samples (V2).
 //
-// Found on the Prahlad Nagar BC-5150, 23 Sep 2026: seven files in
-// spool/zhp-bc5150/results, each 8 KB of NUL bytes, each stamped 20 Sep 13:05
-// — an unclean shutdown losing the data blocks of files written just before
-// it. (The writer is sound: it writes a temp file and renames.) The store read
-// them, caught the parse error, returned null, and said nothing; the samples
-// were simply absent from every count the console showed. That time nothing
-// was lost to HMIS — all five real barcodes had already filed — but the log
-// could not have told anyone either way.
+// Before V2 each sample was its own JSON file, and an unclean shutdown that
+// left one 8 KB of NUL bytes (as on the Prahlad Nagar BC-5150, 23 Sep 2026)
+// was quarantined so the OTHER samples still loaded. Now every sample is a row
+// in one `results` datafile, which NeDB appends to. The same unclean shutdown
+// can tear the LAST appended line — so the store must drop that one line and
+// still load every sample that parses, never refuse the whole file.
 //
-// Pinned here: the file is moved to results/corrupt/, named in a warning, and
-// counted out of the store exactly once; healthy samples beside it are
-// untouched and a later pass does not warn again.
+// Pinned here: two healthy samples are written, a garbage line is appended to
+// the datafile (the torn-write signature), and on reopen both healthy samples
+// load and the store is usable.
 //
 //   npx tsx test/staged-corrupt.test.ts
 // =============================================================================
 
-const G = '\x1b[32m✓\x1b[0m';
+const quiet = { child: () => quiet, info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {} } as any;
 
-const warnings: Array<{ file?: string; reason?: string; msg: string }> = [];
-const log = {
-  child: () => log,
-  info() {},
-  debug() {},
-  trace() {},
-  fatal() {},
-  error() {},
-  warn(o: unknown, m?: string) {
-    if (typeof o === 'object' && o && typeof m === 'string') warnings.push({ ...(o as object), msg: m } as never);
-  },
-} as never;
+function upload(barcode: string): HmisResultUpload {
+  return { equipmentId: 1, eqCode: 'EC', barcode, isQc: false, results: [{ testCode: 'WBC', value: '5.1' }], messageId: `${barcode}-m` };
+}
 
-const dir = mkdtempSync(join(tmpdir(), 'lab-staged-corrupt-'));
-const store = new ResultStore(dir, log);
+async function main(): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'staged-corrupt-'));
+  try {
+    // 1) write two healthy samples and flush to disk
+    const db1 = openDb(dir, quiet);
+    const store1 = new ResultStore(db1.collection<StagedDoc>('results'), 'zhp-bc5150', quiet);
+    await store1.init();
+    await store1.upsert(upload('PL2609230023'));
+    await store1.upsert(upload('PL2609230024'));
+    await db1.close();
 
-const upload = (barcode: string): HmisResultUpload => ({
-  barcode,
-  eqCode: 'ZHPN001',
-  equipmentId: null,
-  isQc: false,
-  results: [
-    { sampleId: barcode, testCode: 'WBC', value: '8.9', unit: null, referenceRange: null, abnormalFlag: null, status: 'F', completedAt: null, instrument: null },
-    { sampleId: barcode, testCode: 'HGB', value: '13.1', unit: null, referenceRange: null, abnormalFlag: null, status: 'F', completedAt: null, instrument: null },
-  ],
+    // 2) simulate an unclean shutdown tearing the last appended line
+    appendFileSync(join(dir, 'results.db'), '{"_id":"zhp-bc5150:PL2609230099","barcode":"PL\x00\x00\x00 torn', 'utf8');
+
+    // 3) reopen: both healthy samples load, the torn line is dropped, no throw
+    const db2 = openDb(dir, quiet);
+    const store2 = new ResultStore(db2.collection<StagedDoc>('results'), 'zhp-bc5150', quiet);
+    await store2.init();
+
+    assert.ok(store2.get('PL2609230023'), 'first healthy sample survived the torn line');
+    assert.ok(store2.get('PL2609230024'), 'second healthy sample survived the torn line');
+    assert.equal(store2.list().length, 2, 'exactly the two healthy samples loaded; the torn line was dropped');
+    // the store is still usable after the corruption
+    await store2.upsert(upload('PL2609230025'));
+    assert.equal(store2.list().length, 3, 'a new sample can still be written after a torn-line recovery');
+    await db2.close();
+
+    console.log('staged-corrupt: a torn datafile line is dropped and healthy samples survive — OK');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
 });
-
-console.log('\n[1] A healthy sample, then the BC-5150\'s all-NUL file beside it');
-store.upsert(upload('PL2609230023'));
-// Byte for byte what was found: an 8 KB run of NULs where JSON should be.
-writeFileSync(join(dir, 'PL2609190030.json'), Buffer.alloc(8498));
-assert.equal(readdirSync(dir).filter((f) => f.endsWith('.json')).length, 2);
-console.log(`  ${G} two files on disk, one of them unreadable`);
-
-console.log('\n[2] Listing the store quarantines it, names it, and keeps the healthy one');
-{
-  const listed = store.list();
-  assert.deepEqual(listed.map((s) => s.barcode), ['PL2609230023'], 'the healthy sample still lists');
-  const hit = warnings.find((w) => w.msg.startsWith('staged results for this sample could not be read'));
-  assert.ok(hit, `expected the quarantine warning, got ${JSON.stringify(warnings.map((w) => w.msg))}`);
-  assert.equal(hit!.file, 'PL2609190030.json');
-  console.log(`  ${G} warned: ${hit!.msg}`);
-  console.log(`  ${G} file: ${hit!.file} — reason: ${hit!.reason}`);
-
-  assert.ok(!existsSync(join(dir, 'PL2609190030.json')), 'the bad file must have been moved out of the sample directory');
-  const quarantined = readdirSync(join(dir, 'corrupt'));
-  assert.equal(quarantined.length, 1, `expected one quarantined file, got ${JSON.stringify(quarantined)}`);
-  assert.ok(quarantined[0]!.startsWith('PL2609190030.json.'), quarantined[0]);
-  console.log(`  ${G} moved to corrupt/${quarantined[0]} — still on disk to look at`);
-}
-
-console.log('\n[3] It is not warned about again, and corrupt/ is never walked as samples');
-{
-  warnings.length = 0;
-  const listed = store.list();
-  assert.deepEqual(listed.map((s) => s.barcode), ['PL2609230023']);
-  assert.deepEqual(warnings, [], `a second pass must be silent, got ${JSON.stringify(warnings)}`);
-  console.log(`  ${G} second pass: one sample listed, nothing warned`);
-}
-
-console.log('\n[4] A file that parses but is not a staged sample goes the same way');
-{
-  warnings.length = 0;
-  writeFileSync(join(dir, 'PL2609190044.json'), '{"not":"a staged sample"}', 'utf8');
-  store.list();
-  const hit = warnings.find((w) => w.file === 'PL2609190044.json');
-  assert.ok(hit, `expected it quarantined too, got ${JSON.stringify(warnings)}`);
-  assert.equal(readdirSync(join(dir, 'corrupt')).length, 2);
-  console.log(`  ${G} ${hit!.reason}`);
-}
-
-rmSync(dir, { recursive: true, force: true });
-console.log('\nstaged-corrupt: all checks passed\n');

@@ -96,7 +96,7 @@ function runtime(
     filing: { mode: 'queue', passIntervalMs: 15000, recheckMs: 300000, keepFiledDays: 2 },
     hl7: { sendingApp: 'LIS', sendingFacility: '', charset: 'UNICODE', ack: true, valueTypes: ['NM'], encoding: 'utf8', idleFlushMs: 0 },
   } as unknown as AnalyzerConfig;
-  return new AnalyzerRuntime(cfg, hmis, dir, log) as unknown as { onMessage(m: unknown): Promise<void> };
+  return new AnalyzerRuntime(cfg, hmis, dir, log) as unknown as { onMessage(m: unknown): Promise<void>; spoolPending(): Array<{ payload: any }> };
 }
 
 const record = (sample: string, stamp: string, blocks: Array<[code: string, value: string]>) =>
@@ -107,10 +107,8 @@ const record = (sample: string, stamp: string, blocks: Array<[code: string, valu
   blocks.map(([code, value]) => String.fromCharCode(Number(code)) + value.padStart(9) + '000}').join('') +
   '|1123      ]';
 
-const queued = (dir: string) => {
-  const pending = join(dir, 'vitros-250-strip-test', 'pending');
-  return readdirSync(pending).map((f) => JSON.parse(readFileSync(join(pending, f), 'utf8')));
-};
+// V2: the spool is in the DB; read the pending items from the runtime's store.
+const queued = (rt: { spoolPending(): Array<{ payload: any }> }) => rt.spoolPending();
 
 console.log('\n[2] strip: the rerun is queued under the base barcode, and logged');
 {
@@ -120,7 +118,7 @@ console.log('\n[2] strip: the rerun is queued under the base barcode, and logged
   // PL2609240011/R 90=56, the case from spool/vitros-250/failed.
   await rt.onMessage(parseResultFile(record('PL2609240011/R', '1946030924', [['90', '56']]), new Date('2026-09-24T19:46:03')));
 
-  const items = queued(dir);
+  const items = queued(rt);
   assert.equal(items.length, 1);
   const payload = items[0].payload ?? items[0];
   assert.equal(payload.barcode, 'PL2609240011', JSON.stringify(payload).slice(0, 200));
@@ -142,7 +140,7 @@ console.log('\n[3] report (default): unchanged — the id is kept as the analyze
   const warned: Array<Record<string, unknown> & { msg: string }> = [];
   const rt = runtime(dir, 'report', warned);
   await rt.onMessage(parseResultFile(record('PL2609240011/R', '1946030924', [['90', '56']]), new Date('2026-09-24T19:46:03')));
-  const payload = queued(dir)[0].payload ?? queued(dir)[0];
+  const payload = queued(rt)[0].payload ?? queued(rt)[0];
   assert.equal(payload.barcode, 'PL2609240011/R');
   assert.ok(!warned.some((w) => w.msg.startsWith('sample id trimmed')));
   console.log(`  ${G} still ${payload.barcode}; nothing stripped`);
@@ -175,7 +173,7 @@ console.log('\n[5] sampleIdFormat on a machine with rerunSuffix "report": still 
   const warned: Array<Record<string, unknown> & { msg: string }> = [];
   const rt = runtime(dir, 'report', warned, FORMAT);
   await rt.onMessage(parseResultFile(record('PL2609280007R', '0937000929', [['90', '41']]), new Date('2026-09-29T09:37:00')));
-  const payload = queued(dir)[0].payload ?? queued(dir)[0];
+  const payload = queued(rt)[0].payload ?? queued(rt)[0];
   assert.equal(payload.barcode, 'PL2609280007');
   const hit = warned.find((w) => w.msg.startsWith('sample id trimmed'));
   assert.equal(hit?.rule, 'sampleIdFormat');

@@ -26,9 +26,9 @@ export interface AdminBackend {
   statuses(): AnalyzerStatus[];
   wire(id: string): WireLogEntry[] | null;
   spool(id: string): { pending: SpoolEnvelope<HmisResultUpload>[]; failed: SpoolEnvelope<HmisResultUpload>[] } | null;
-  retry(id: string, msgId: string): boolean;
+  retry(id: string, msgId: string): Promise<boolean>;
   clearWire(id: string): boolean;
-  remove(id: string, msgId: string): boolean;
+  remove(id: string, msgId: string): Promise<boolean>;
   /** filing.mode "staged" analyzers — null for a queued one. */
   staged(id: string): StagedSummary[] | null;
   /** The order store, each HMIS row marked sync / no-sync. */
@@ -39,8 +39,8 @@ export interface AdminBackend {
   resendOrder(id: string, barcode: string): Promise<ResendReport | null>;
   fileNow(id: string, barcode: string): Promise<boolean>;
   /** Returns the barcode the sample now sits under, or null. */
-  rekey(id: string, from: string, to: string): string | null;
-  removeStaged(id: string, barcode: string): boolean;
+  rekey(id: string, from: string, to: string): Promise<string | null>;
+  removeStaged(id: string, barcode: string): Promise<boolean>;
   /** The console's "Force" push (config Force_Hmis) — offered only when a
    *  password is set, and only run when it matches. */
   forceEnabled(): boolean;
@@ -209,7 +209,7 @@ export class AdminServer {
       const retryMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/retry\/(.+)$/);
       if (method === 'POST' && retryMatch) {
         if (!this.sameOrigin(req)) return this.json(res, { error: 'cross-origin request rejected' }, 403);
-        const ok = this.backend.retry(retryMatch[1]!, decodeURIComponent(retryMatch[2]!));
+        const ok = await this.backend.retry(retryMatch[1]!, decodeURIComponent(retryMatch[2]!));
         return this.json(res, { ok }, ok ? 200 : 404);
       }
 
@@ -219,7 +219,7 @@ export class AdminServer {
       if (method === 'DELETE' && removeMatch) {
         if (!this.sameOrigin(req)) return this.json(res, { error: 'cross-origin request rejected' }, 403);
         const msgId = decodeURIComponent(removeMatch[2]!);
-        const ok = this.backend.remove(removeMatch[1]!, msgId);
+        const ok = await this.backend.remove(removeMatch[1]!, msgId);
         if (ok) this.logger.warn({ analyzer: removeMatch[1], msgId }, 'queued sample removed from the admin console');
         return this.json(res, ok ? { ok } : { error: 'unknown queue item' }, ok ? 200 : 404);
       }
@@ -320,7 +320,7 @@ export class AdminServer {
           /* not JSON — treated as no barcode given */
         }
         if (!to) return this.json(res, { error: 'the new barcode is required' }, 400);
-        const moved = this.backend.rekey(id, barcode, to);
+        const moved = await this.backend.rekey(id, barcode, to);
         if (moved) this.logger.warn({ analyzer: id, from: barcode, to: moved }, 'staged sample re-keyed from the admin console');
         return this.json(res, moved ? { ok: true, barcode: moved } : { error: 'unknown sample' }, moved ? 200 : 404);
       }
@@ -329,7 +329,7 @@ export class AdminServer {
       if (method === 'DELETE' && stagedRemove) {
         if (!this.sameOrigin(req)) return this.json(res, { error: 'cross-origin request rejected' }, 403);
         const barcode = decodeURIComponent(stagedRemove[2]!);
-        const ok = this.backend.removeStaged(stagedRemove[1]!, barcode);
+        const ok = await this.backend.removeStaged(stagedRemove[1]!, barcode);
         if (ok) this.logger.warn({ analyzer: stagedRemove[1], barcode }, 'staged sample removed from the admin console');
         return this.json(res, ok ? { ok } : { error: 'unknown sample' }, ok ? 200 : 404);
       }

@@ -4,6 +4,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig, type AnalyzerConfig } from '../src/config.js';
+import { openDb, type Db } from '../src/db/index.js';
 import { HmisUnavailableError } from '../src/hmis/client.js';
 import { AnalyzerRuntime } from '../src/session/orchestrator.js';
 import type { HostQuery, HmisResultUpload } from '../src/types.js';
@@ -161,7 +162,7 @@ function analyzerCfg(mode: Mode, extra: Record<string, unknown> = {}, port = 159
     JSON.stringify({
       logLevel: 'error',
       // Never used (no Connector is built here), but never the repo's ./spool or ./logs either.
-      spoolDir: join(root, 'unused-spool'),
+      spoolDir: join(root, 'unused-spool'), database: { dir: join(root, 'data') },
       retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(root, 'unused-logs'), includeSpoolPending: true },
       admin: { host: '127.0.0.1', port: 1, authFile: join(root, 'unused-auth.json') },
       autoCertify: { enabled: false, logFile: null },
@@ -192,10 +193,19 @@ type Inner = {
   pollOrders(): Promise<void>;
   link: { sendOrders(o: unknown[]): Promise<void> };
 };
-function runtime(spool: string, mode: Mode, H: FakeLane, G: FakeLane, extra: Record<string, unknown> = {}, port?: number) {
+// One shared DB per spool dir, so a second runtime on the same dir is a genuine
+// "restart" that loads what the first persisted (as the old file spool did).
+const dbs = new Map<string, Db>();
+const dbFor = (spool: string): Db => {
+  let d = dbs.get(spool);
+  if (!d) dbs.set(spool, (d = openDb(spool, rec)));
+  return d;
+};
+async function runtime(spool: string, mode: Mode, H: FakeLane, G: FakeLane, extra: Record<string, unknown> = {}, port?: number) {
   const cfg = analyzerCfg(mode, extra, port);
   const gw = mode === 'both' ? { hinai: H.gateway(), genx: G.gateway() } : mode === 'hinai' ? { hinai: H.gateway() } : { genx: G.gateway() };
-  const rt = new AnalyzerRuntime(cfg, gw as any, spool, rec);
+  const rt = new AnalyzerRuntime(cfg, gw as any, spool, rec, dbFor(spool));
+  await rt.init(); // load the stores from the DB, exactly as start() does
   return { rt, inner: rt as unknown as Inner };
 }
 let msgN = 0;
@@ -223,34 +233,32 @@ const newSpool = (name: string) => {
 // Relative to now: a fixed date ages past retention.days and the runtime's
 // start-up sweep discards the old-code spool before the checks look at it.
 const T0 = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-function writeOldOrder(spool: string, barcode: string, rows: Array<[string, number]>) {
-  const dir = join(spool, 'chem', 'orders');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, `${barcode}.json`),
-    JSON.stringify({
-      barcode,
-      sampleId: barcode,
-      rows: rows.map(([identifier, labResultId]) => ({
-        sampleID: barcode, equipmentId: 1, identifier, ipAddress: '', isTransmitted: true, labResultId, labServiceId: 10, portNo: '', parameterId: labResultId, resultType: null,
-      })),
-      testCodes: rows.map(([c]) => c),
-      patient: null,
-      specimenType: null,
-      priority: 'R',
-      downloaded: rows.map(([c]) => c),
-      firstSeenAt: T0,
-      updatedAt: T0,
-      source: 'poll',
-    }),
-  );
+async function writeOldOrder(spool: string, barcode: string, rows: Array<[string, number]>) {
+  // A pre-lanes order row has NO `source` on it — that is what migrateLanes keys on.
+  const _id = `chem:${barcode}`;
+  await dbFor(spool).collection('orders').update({ _id }, {
+    _id,
+    analyzerId: 'chem',
+    barcode,
+    sampleId: barcode,
+    rows: rows.map(([identifier, labResultId]) => ({
+      sampleID: barcode, equipmentId: 1, identifier, ipAddress: '', isTransmitted: true, labResultId, labServiceId: 10, portNo: '', parameterId: labResultId, resultType: null,
+    })),
+    testCodes: rows.map(([c]) => c),
+    patient: null,
+    specimenType: null,
+    priority: 'R',
+    downloaded: rows.map(([c]) => c),
+    firstSeenAt: T0,
+    updatedAt: T0,
+    source: 'poll',
+  }, { upsert: true });
 }
-function writeOldSample(spool: string, barcode: string, values: Array<[string, string, number | null]>) {
-  const dir = join(spool, 'chem', 'results');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, `${barcode}.json`),
-    JSON.stringify({
+async function writeOldSample(spool: string, barcode: string, values: Array<[string, string, number | null]>) {
+  const _id = `chem:${barcode}`;
+  await dbFor(spool).collection('results').update({ _id }, {
+      _id,
+      analyzerId: 'chem',
       barcode,
       eqCode: 'EQC',
       equipmentId: 1,
@@ -272,8 +280,7 @@ function writeOldSample(spool: string, barcode: string, values: Array<[string, s
         ]),
       ),
       raw: null,
-    }),
-  );
+  }, { upsert: true });
 }
 
 // =============================================================================
@@ -282,32 +289,30 @@ console.log('\n— B4 / C1: data written by the old code');
 // C1: migration runs at runtime START (the test calls start(), which also
 // covers an implementation that does it in the constructor).
 async function started(spool: string, mode: Mode, H: FakeLane, G: FakeLane, extra: Record<string, unknown> = {}) {
-  const r = runtime(spool, mode, H, G, extra, await freePort());
+  const r = await runtime(spool, mode, H, G, extra, await freePort());
   await r.rt.start();
   await until('the filer to be idle', () => !r.inner.filer.running);
   return r;
 }
 type DiskRow = { identifier: string; labResultId: number | null; source?: Lane | null; migrated?: boolean; quarantined?: boolean };
-const diskOrder = (spool: string, b: string) =>
-  JSON.parse(readFileSync(join(spool, 'chem', 'orders', `${b}.json`), 'utf8')) as { rows: DiskRow[] };
-const lanesMarker = (spool: string) => {
-  const p = join(spool, 'chem', 'orders', '.lanes.json');
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as { migratedAt?: string; lanes?: Lane[] }) : null;
-};
+const diskOrder = async (spool: string, b: string) =>
+  (await dbFor(spool).collection('orders').findOne({ _id: `chem:${b}` })) as unknown as { rows: DiskRow[] };
+const lanesMarker = async (spool: string) =>
+  (await dbFor(spool).collection('orders').findOne({ _id: 'chem:__lanes__' })) as { migratedAt?: string; lanes?: Lane[] } | null;
 const quarantineWarns = (from: number) => warns.slice(from).filter((w) => /cannot tell which HMIS/i.test(w)).length;
 
 await check('C1 first start in single hinai: old rows tagged hinai + migrated, .lanes.json written; files exactly as before', async () => {
   const spool = newSpool('c1-single');
-  writeOldOrder(spool, 'O1', [['TSH3', 1001], ['B12', 1002]]);
-  writeOldSample(spool, 'O1', [['TSH3', '2.1', 1001], ['B12', '400', null]]);
+  await writeOldOrder(spool, 'O1', [['TSH3', 1001], ['B12', 1002]]);
+  await writeOldSample(spool, 'O1', [['TSH3', '2.1', 1001], ['B12', '400', null]]);
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   const w0 = warns.length;
   const { rt, inner } = await started(spool, 'hinai', H, G);
   try {
-    const rows = diskOrder(spool, 'O1').rows;
+    const rows = (await diskOrder(spool, 'O1')).rows;
     assert.ok(rows.every((r) => r.source === 'hinai' && r.migrated === true), `rows tagged hinai + migrated (${JSON.stringify(rows)})`);
-    const marker = lanesMarker(spool);
+    const marker = await lanesMarker(spool);
     assert.ok(marker?.migratedAt, `.lanes.json written (${JSON.stringify(marker)})`);
     assert.deepEqual(marker!.lanes, ['hinai']);
     assert.equal(quarantineWarns(w0), 0, 'nothing quarantined in single mode');
@@ -324,15 +329,15 @@ await check('C1 first start in single hinai: old rows tagged hinai + migrated, .
   }
   // A later start, now in both mode: never migrated again, the hinai tag stands.
   const w1 = warns.length;
-  const marker = lanesMarker(spool);
+  const marker = await lanesMarker(spool);
   const H2 = new FakeLane('hinai');
   const G2 = new FakeLane('genx');
   G2.add('O1', 'B12', 5002);
   const later = await started(spool, 'both', H2, G2);
   try {
     assert.equal(quarantineWarns(w1), 0, 'no quarantine on a later start');
-    assert.deepEqual(lanesMarker(spool), marker, '.lanes.json untouched');
-    assert.ok(diskOrder(spool, 'O1').rows.every((r) => r.source === 'hinai' && r.migrated === true && !r.quarantined), 'rows keep the hinai tag');
+    assert.deepEqual(await lanesMarker(spool), marker, 'lane marker untouched');
+    assert.ok((await diskOrder(spool, 'O1')).rows.every((r) => r.source === 'hinai' && r.migrated === true && !r.quarantined), 'rows keep the hinai tag');
     stage(later.inner, 'O1', { TSH3: '2.1', B12: '401' }); // a rerun of B12
     await pass(later.inner);
     assert.deepEqual(H2.posted.map((r) => `${r.identifier}@${r.labResultId}`), ['B12@1002'], 'HINAI files against the migrated HINAI row');
@@ -344,8 +349,8 @@ await check('C1 first start in single hinai: old rows tagged hinai + migrated, .
 
 await check('C1 first start in both mode: old rows quarantined — never posted, acknowledged or forced; one warn', async () => {
   const spool = newSpool('c1-both');
-  writeOldOrder(spool, 'O1', [['TSH3', 1001], ['B12', 1002]]);
-  writeOldSample(spool, 'O1', [['TSH3', '2.1', 1001], ['B12', '400', null]]);
+  await writeOldOrder(spool, 'O1', [['TSH3', 1001], ['B12', 1002]]);
+  await writeOldSample(spool, 'O1', [['TSH3', '2.1', 1001], ['B12', '400', null]]);
   const H = new FakeLane('hinai'); // HINAI does not list the tube right now
   const G = new FakeLane('genx');
   G.add('O1', 'TSH3', 5001);
@@ -353,15 +358,24 @@ await check('C1 first start in both mode: old rows quarantined — never posted,
   const w0 = warns.length;
   const { rt, inner } = await started(spool, 'both', H, G);
   try {
-    const rows = diskOrder(spool, 'O1').rows;
+    const rows = (await diskOrder(spool, 'O1')).rows;
     assert.equal(rows.length, 2, 'kept on disk');
     assert.ok(rows.every((r) => r.quarantined === true && r.source === null), `quarantined, source null (${JSON.stringify(rows)})`);
     assert.equal(quarantineWarns(w0), 1, 'exactly one warn for the analyzer');
-    assert.ok(lanesMarker(spool)?.migratedAt, '.lanes.json written');
+    assert.ok((await lanesMarker(spool))?.migratedAt, 'lane marker written');
     await pass(inner);
-    assert.equal(H.posted.length + G.posted.length, 0, 'the quarantined rows give HINAI no order: held, nothing posted');
-    assert.match(inner.staged.get('O1')!.lastError ?? '', /only in GenX/);
+    // No cross-lane hold (filer.ts, the lab's rule since 2026-11-17): GenX lists
+    // the tube, so the waiting B12 files to GenX at once against GenX's OWN live
+    // row (5001). HINAI has no order yet — the quarantined rows give it nothing
+    // to file against — so its side stays pending, and no quarantined row is used.
+    assert.deepEqual(G.posted.map((r) => `${r.identifier}@${r.labResultId}`), ['B12@5001'], 'GenX files its own live order; the quarantined rows are never used');
+    assert.deepEqual(H.posted.map((r) => r.labResultId), [], 'HINAI has no order for the tube yet: nothing posted there');
+    assert.match(inner.staged.get('O1')!.lastError ?? '', /HINAI has no order/);
     H.add('O1', 'B12', 1102); // HINAI lists the tube again, under its live row
+    // filer.ts: a lane with no order re-asks HMIS on a later pass (recheckMs
+    // cadence, min 30s). Simulate that window having elapsed so this stays one
+    // fast test rather than a real-time wait — a timer pass then re-polls HINAI.
+    (inner.staged.get('O1') as unknown as { lastCheckedAt: string | null }).lastCheckedAt = null;
     await pass(inner);
     assert.deepEqual(H.posted.map((r) => `${r.identifier}@${r.labResultId}`), ['B12@1102'], 'HINAI filed against its LIVE row');
     assert.deepEqual(G.posted.map((r) => `${r.identifier}@${r.labResultId}`), ['B12@5001']);
@@ -375,8 +389,8 @@ await check('C1 first start in both mode: old rows quarantined — never posted,
 
 await check('C1 both mode after a first start: an old filed value does not go to GenX (B1); a waiting one files to both', async () => {
   const spool = newSpool('c1-both-b1');
-  writeOldOrder(spool, 'O2', [['TSH3', 1201], ['B12', 1202]]);
-  writeOldSample(spool, 'O2', [['TSH3', '2.1', 1201], ['B12', '400', null]]);
+  await writeOldOrder(spool, 'O2', [['TSH3', 1201], ['B12', 1202]]);
+  await writeOldSample(spool, 'O2', [['TSH3', '2.1', 1201], ['B12', '400', null]]);
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   H.add('O2', 'TSH3', 1201);
@@ -407,11 +421,11 @@ await check('B1 a sample filed in single hinai: after the switch nothing goes an
   H.add('S2', 'B12', 2002);
   G.add('S2', 'TSH3', 6001);
   G.add('S2', 'B12', 6002);
-  const a = runtime(spool, 'hinai', H, G).inner;
+  const a = (await runtime(spool, 'hinai', H, G)).inner;
   stage(a, 'S2', { TSH3: '1.5' });
   await pass(a);
   assert.equal(H.postedFor('S2').length, 1);
-  const b = runtime(spool, 'both', H, G);
+  const b = await runtime(spool, 'both', H, G);
   await pass(b.inner);
   await pass(b.inner);
   assert.equal(H.postedFor('S2').length, 1, 'nothing re-posted to HINAI');
@@ -429,10 +443,10 @@ await check('B1 console: a sample complete before the switch shows nothing waiti
   const G = new FakeLane('genx');
   H.add('S2C', 'TSH3', 2101);
   G.add('S2C', 'TSH3', 6101);
-  const a = runtime(spool, 'hinai', H, G).inner;
+  const a = (await runtime(spool, 'hinai', H, G)).inner;
   stage(a, 'S2C', { TSH3: '1.5' });
   await pass(a);
-  const b = runtime(spool, 'both', H, G);
+  const b = await runtime(spool, 'both', H, G);
   const sum = (b.rt.stagedSummaries() ?? []).find((s) => s.barcode === 'S2C') as unknown as {
     complete: boolean;
     lanes?: Array<{ lane: Lane; waiting: number }>;
@@ -450,12 +464,12 @@ await check('B3 a sample waiting for a missing GenX lane is complete after a res
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   H.add('S3', 'TSH3', 3001);
-  const a = runtime(spool, 'both', H, G).inner;
+  const a = (await runtime(spool, 'both', H, G)).inner;
   stage(a, 'S3', { TSH3: '3.3' });
   await pass(a);
   assert.match(a.staged.get('S3')!.lastError ?? '', /GenX has no order/);
   assert.deepEqual(H.postedFor('S3').map((r) => `${r.identifier}@${r.labResultId}`), ['TSH3@3001'], 'filed to HINAI at once');
-  const b = runtime(spool, 'hinai', H, G).inner;
+  const b = (await runtime(spool, 'hinai', H, G)).inner;
   await pass(b);
   assert.equal(H.postedFor('S3').length, 1, 'not re-posted after the switch');
   assert.ok(complete(b.staged.get('S3')));
@@ -468,12 +482,12 @@ await check('B3 a value filed in HINAI only (GenX was failing) is NOT re-posted 
   H.add('S3D', 'TSH3', 3101);
   G.add('S3D', 'TSH3', 7101);
   G.failPost = true;
-  const a = runtime(spool, 'both', H, G).inner;
+  const a = (await runtime(spool, 'both', H, G)).inner;
   stage(a, 'S3D', { TSH3: '3.9' });
   await pass(a);
   assert.equal(H.postedFor('S3D').length, 1, 'filed in HINAI');
   assert.ok(!a.staged.get('S3D')!.values.TSH3!.filedAt, 'not done: GenX failed');
-  const b = runtime(spool, 'hinai', H, G).inner;
+  const b = (await runtime(spool, 'hinai', H, G)).inner;
   await pass(b);
   await pass(b);
   assert.equal(H.postedFor('S3D').length, 1, `HINAI must not be sent TSH3 a second time (got ${H.postedFor('S3D').length} posts)`);
@@ -487,11 +501,11 @@ await check('B3 the same, switching to single genx: GenX files it, HINAI untouch
   H.add('S3G', 'TSH3', 3201);
   G.add('S3G', 'TSH3', 7201);
   G.failPost = true;
-  const a = runtime(spool, 'both', H, G).inner;
+  const a = (await runtime(spool, 'both', H, G)).inner;
   stage(a, 'S3G', { TSH3: '4.0' });
   await pass(a);
   G.failPost = false;
-  const b = runtime(spool, 'genx', H, G).inner;
+  const b = (await runtime(spool, 'genx', H, G)).inner;
   await pass(b);
   await pass(b);
   assert.equal(H.postedFor('S3G').length, 1, 'HINAI not posted again');
@@ -509,7 +523,7 @@ await check('B2 TSH3 only in HINAI rows: files to HINAI, waits for GenX; File no
   H.add('T4', 'TSH3', 4001);
   H.add('T4', 'B12', 4002);
   G.add('T4', 'B12', 8002);
-  const { rt, inner } = runtime(spool, 'both', H, G);
+  const { rt, inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'T4', { TSH3: '2.0', B12: '300' });
   await pass(inner);
   assert.deepEqual(sorted(H.postedFor('T4').map((r) => r.identifier)), ['B12', 'TSH3']);
@@ -537,7 +551,7 @@ await check('a lane whose lookup fails while it has no rows: the other lane stil
   const G = new FakeLane('genx');
   H.add('T5', 'TSH3', 5101);
   G.failLookup = true;
-  const { rt, inner } = runtime(spool, 'both', H, G);
+  const { rt, inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'T5', { TSH3: '1.1' });
   await pass(inner);
   const s = inner.staged.get('T5')!;
@@ -561,7 +575,7 @@ await check('File now with the tube in neither lane: stays waiting, nothing post
   const spool = newSpool('neither');
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
-  const { rt, inner } = runtime(spool, 'both', H, G);
+  const { rt, inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'T5N', { TSH3: '1.1' });
   await pass(inner);
   assert.match(inner.staged.get('T5N')!.lastError ?? '', /no order row yet in/);
@@ -585,7 +599,7 @@ await check('certified GenX lines are not certified again after a restart; a fai
   H.add('C7', 'B12', 6701);
   G.add('C7', 'B12', 8701);
   G.failCertify = 0;
-  const a = runtime(spool, 'both', H, G, { genxAutoCertify: true }).inner;
+  const a = (await runtime(spool, 'both', H, G, { genxAutoCertify: true })).inner;
   stage(a, 'C6', { TSH3: '2.2' });
   await pass(a);
   assert.deepEqual(G.certified, [8601]);
@@ -593,7 +607,7 @@ await check('certified GenX lines are not certified again after a restart; a fai
   stage(a, 'C7', { B12: '500' });
   await pass(a);
   assert.deepEqual(G.certified, [8601], '8701 failed');
-  const b = runtime(spool, 'both', H, G, { genxAutoCertify: true }).inner;
+  const b = (await runtime(spool, 'both', H, G, { genxAutoCertify: true })).inner;
   await pass(b);
   await pass(b);
   assert.deepEqual(sorted(G.certified.map(String)), ['8601', '8701'], 'after restart: 8701 retried once, 8601 not repeated');
@@ -607,7 +621,7 @@ await check('a one-lane tube files at once and is not re-posted after a restart;
   const G = new FakeLane('genx');
   H.add('H6', 'TSH3', 6801);
   G.add('K6', 'B12', 8901);
-  const a = runtime(spool, 'both', H, G);
+  const a = await runtime(spool, 'both', H, G);
   stage(a.inner, 'H6', { TSH3: '1.0' });
   stage(a.inner, 'K6', { B12: '200' });
   await pass(a.inner);
@@ -615,7 +629,7 @@ await check('a one-lane tube files at once and is not re-posted after a restart;
   assert.equal(G.postedFor('K6').length, 1, 'K6 filed to GenX at once');
   await a.rt.stagedFileNow('K6');
   assert.equal(a.inner.staged.get('K6')!.values.B12!.lanes?.hinai?.skipped, 'operator');
-  const b = runtime(spool, 'both', H, G).inner;
+  const b = (await runtime(spool, 'both', H, G)).inner;
   H.add('K6', 'B12', 6901); // HINAI now lists the skipped tube
   await pass(b);
   await pass(b);
@@ -635,7 +649,7 @@ await check('HINAI acknowledge fails: values stay filed there, no re-post; GenX 
   H.add('A7', 'TSH3', 7701);
   G.add('A7', 'TSH3', 9701);
   H.failAck = true;
-  const { inner } = runtime(spool, 'both', H, G);
+  const { inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'A7', { TSH3: '3.0' });
   await pass(inner);
   await pass(inner);
@@ -662,7 +676,7 @@ await check('a queue analyzer in both mode runs staged; its old queue is migrate
   G.add('Q8', 'GLU', 9801);
   G.add('Q8', 'UREA', 9801);
   const port = await freePort();
-  const { rt, inner } = runtime(spool, 'both', H, G, { filing: {} }, port);
+  const { rt, inner } = await runtime(spool, 'both', H, G, { filing: {} }, port);
   try {
     await rt.start();
     await until('the filer to be idle', () => !inner.filer.running);
@@ -687,7 +701,7 @@ await check('a QC sample in both mode is posted to neither lane', async () => {
   G.add('QC1001', 'GLU', 2);
   H.add('PT1001', 'GLU', 3);
   G.add('PT1001', 'GLU', 4);
-  const { inner } = runtime(spool, 'both', H, G, { qc: { sampleIdPrefixes: ['QC'] } });
+  const { inner } = await runtime(spool, 'both', H, G, { qc: { sampleIdPrefixes: ['QC'] } });
   await inner.onMessage({ protocol: 'astm', queries: [], results: [{ sampleId: 'QC1001', testCode: 'GLU', value: '5.0' }, { sampleId: 'PT1001', testCode: 'GLU', value: '6.0' }], raw: '' });
   await wait(50);
   await until('the filer to be idle', () => !inner.filer.running);
@@ -704,7 +718,7 @@ await check('U-WAM pairing + both mode: pairing hold first, then HINAI files, th
   const G = new FakeLane('genx');
   H.add('U10', 'GLU', 1001);
   H.add('U10', 'RBC', 1002);
-  const { inner } = runtime(spool, 'both', H, G, { filing: { mode: 'staged', pairing: { devices: ['UC-3500', 'UF-4000'], maxWaitMs: null } } });
+  const { inner } = await runtime(spool, 'both', H, G, { filing: { mode: 'staged', pairing: { devices: ['UC-3500', 'UF-4000'], maxWaitMs: null } } });
   stage(inner, 'U10', { GLU: 'neg' }, 'UC-3500');
   await pass(inner);
   const first = inner.staged.get('U10')!.lastError ?? '';
@@ -733,7 +747,7 @@ await check('ASTM host query in both mode: one reply carrying the union', async 
   H.add('Q11', 'CREA', 2);
   G.add('Q11', 'GLU', 3);
   G.add('Q11', 'UREA', 4);
-  const { inner } = runtime(spool, 'both', H, G);
+  const { inner } = await runtime(spool, 'both', H, G);
   const sent: unknown[][] = [];
   inner.link.sendOrders = async (o) => {
     sent.push(o);
@@ -758,7 +772,7 @@ await check('host query with a slow GenX (8 s): the analyzer is answered within 
   H.add('Q14', 'CREA', 2);
   G.add('Q14', 'UREA', 3);
   G.delayMs = 8000;
-  const { inner } = runtime(newSpool('slow-genx-query'), 'both', H, G);
+  const { inner } = await runtime(newSpool('slow-genx-query'), 'both', H, G);
   const sent: unknown[][] = [];
   inner.link.sendOrders = async (o) => {
     sent.push(o);
@@ -785,7 +799,7 @@ await check('order poll asks every lane/day at once: slow HINAI + slow GenX cost
   G.add('Q21', 'GLU', 2);
   H.delayMs = 1000;
   G.delayMs = 1500;
-  const { inner } = runtime(newSpool('poll-parallel'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
+  const { inner } = await runtime(newSpool('poll-parallel'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
   const t0 = Date.now();
   await inner.pollOrders();
   const took = Date.now() - t0;
@@ -809,7 +823,7 @@ await check('order poll with GenX down (8 s): HINAI polled on time, GenX answer 
   H.add('Q30', 'APTT-FS', 1);
   G.add('Q31', 'GLU', 2);
   G.delayMs = 8000;
-  const { inner } = runtime(newSpool('poll-genx-down'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
+  const { inner } = await runtime(newSpool('poll-genx-down'), 'both', H, G, { orderPoll: { enabled: true, download: false, intervalMs: 60000, lookbackDays: 1 } });
   const store = (inner as unknown as { orders: { get(b: string): unknown } }).orders;
   const t0 = Date.now();
   await inner.pollOrders();
@@ -834,7 +848,7 @@ await check('CS-2500 APTT adopt: APTT listed only under another equipment -> pro
   // Another location's tube: its APTT must never be adopted.
   H.add('OT1', 'PT-THS', 34, { equipmentCode: 'EC026', equipmentId: 235274374, labResultId: 300, labServiceId: 286, siteId: 2 });
   H.add('OT1', 'X', 9505, { ...aptt, equipmentCode: 'ECV009', eqIdntifier: undefined, equipmentId: 234035180, labResultId: 400, siteId: 999 });
-  const { inner } = runtime(newSpool('aptt-adopt'), 'hinai', H, G, { id: 'sysmex-cs2500', equipmentCode: 'EC026', siteIds: ['2', '3562087'] });
+  const { inner } = await runtime(newSpool('aptt-adopt'), 'hinai', H, G, { id: 'sysmex-cs2500', equipmentCode: 'EC026', siteIds: ['2', '3562087'] });
   const sent: Array<{ testCodes: string[] }>[] = [];
   inner.link.sendOrders = async (o) => { sent.push(o as never); };
   await inner.answerQuery({ sampleId: 'ZC1', testCodes: [], specimenIdField: 'ZC1' } as HostQuery);
@@ -863,7 +877,7 @@ await check('filing with GenX slow (8 s): the HINAI result is posted within ~3 s
   const G = new FakeLane('genx');
   H.add('B1', 'pH', 1);
   G.delayMs = 8000;
-  const { inner } = runtime(newSpool('slow-genx-filing'), 'both', H, G);
+  const { inner } = await runtime(newSpool('slow-genx-filing'), 'both', H, G);
   stage(inner, 'B1', { pH: '7.40' });
   const t0 = Date.now();
   await inner.filer.run('message', 'B1');
@@ -875,7 +889,7 @@ await check('filing with GenX slow (8 s): the HINAI result is posted within ~3 s
 await check('a result arriving during a long pass is filed next, not after the backlog', async () => {
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
-  const { inner } = runtime(newSpool('urgent-follow-up'), 'hinai', H, G);
+  const { inner } = await runtime(newSpool('urgent-follow-up'), 'hinai', H, G);
   for (let i = 0; i < 8; i++) stage(inner, `W${i}`, { pH: '7.30' }); // no order anywhere: the backlog
   H.delayMs = 400; // every live lookup is slow: the pass takes > 3 s
   const pass = inner.filer.run('timer');
@@ -901,7 +915,7 @@ await check('one run per assay: same tube in HINAI and GenX, two spellings of on
   const extra = { testCodeAliases: { O2Hb: 'FO2Hb' }, orderPoll: { enabled: true, download: true, intervalMs: 60000, lookbackDays: 0 } };
   // Host query: one reply, each assay once.
   {
-    const { inner } = runtime(newSpool('one-run-query'), 'both', H, G, extra);
+    const { inner } = await runtime(newSpool('one-run-query'), 'both', H, G, extra);
     const sent: unknown[][] = [];
     inner.link.sendOrders = async (o) => {
       sent.push(o);
@@ -916,7 +930,7 @@ await check('one run per assay: same tube in HINAI and GenX, two spellings of on
     const G2 = new FakeLane('genx');
     H2.add('P13', 'FO2Hb', 11);
     H2.add('P13', 'GLU', 12);
-    const { inner } = runtime(newSpool('one-run-poll'), 'both', H2, G2, extra);
+    const { inner } = await runtime(newSpool('one-run-poll'), 'both', H2, G2, extra);
     const pushes: string[][] = [];
     inner.link.sendOrders = async (o) => {
       for (const x of o as Array<{ testCodes: string[] }>) pushes.push(x.testCodes);
@@ -942,7 +956,7 @@ await check('genxAutoCertify off in both mode: no certify call ever', async () =
   const G = new FakeLane('genx');
   H.add('N12', 'TSH3', 1);
   G.add('N12', 'TSH3', 2);
-  const { inner } = runtime(spool, 'both', H, G);
+  const { inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'N12', { TSH3: '1' });
   await pass(inner);
   await pass(inner);
@@ -955,7 +969,7 @@ console.log('\n— C1: wrong-row / wrong-line hazards of the upgrade');
 
 await check('C1 a site that ran api "genx", first started in both mode: HINAI never files against the old GenX line id', async () => {
   const spool = newSpool('c1-genx-to-both');
-  writeOldOrder(spool, 'R14', [['TSH3', 77001]]); // labResultId = a GenX sampleLineId
+  await writeOldOrder(spool, 'R14', [['TSH3', 77001]]); // labResultId = a GenX sampleLineId
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   H.add('R14', 'TSH3', 93000014);
@@ -974,14 +988,14 @@ await check('C1 a site that ran api "genx", first started in both mode: HINAI ne
 
 await check('C1 the same site upgraded the documented way (first start single genx, then both): rows stay GenX', async () => {
   const spool = newSpool('c1-genx-then-both');
-  writeOldOrder(spool, 'R14', [['TSH3', 77001]]);
+  await writeOldOrder(spool, 'R14', [['TSH3', 77001]]);
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   H.add('R14', 'TSH3', 93000014);
   G.add('R14', 'TSH3', 77001);
   const first = await started(spool, 'genx', H, G);
   await first.rt.stop();
-  assert.ok(diskOrder(spool, 'R14').rows.every((r) => r.source === 'genx' && r.migrated === true), 'tagged genx at the first start');
+  assert.ok((await diskOrder(spool, 'R14')).rows.every((r) => r.source === 'genx' && r.migrated === true), 'tagged genx at the first start');
   const both = await started(spool, 'both', H, G);
   try {
     stage(both.inner, 'R14', { TSH3: '5.0' });
@@ -995,13 +1009,13 @@ await check('C1 the same site upgraded the documented way (first start single ge
 
 await check('C1 a HINAI site first started in single genx with genxAutoCertify: a line backed by a migrated row is never certified', async () => {
   const spool = newSpool('c1-hinai-to-genx');
-  writeOldOrder(spool, 'R15', [['TSH3', 93000015]]); // a HINAI labResultId, wrongly attributed to GenX
+  await writeOldOrder(spool, 'R15', [['TSH3', 93000015]]); // a HINAI labResultId, wrongly attributed to GenX
   const H = new FakeLane('hinai');
   const G = new FakeLane('genx');
   G.add('R15', 'TSH3', 77015);
   const { rt, inner } = await started(spool, 'genx', H, G, { genxAutoCertify: true });
   try {
-    assert.ok(diskOrder(spool, 'R15').rows.every((r) => r.migrated === true), 'migrated');
+    assert.ok((await diskOrder(spool, 'R15')).rows.every((r) => r.migrated === true), 'migrated');
     stage(inner, 'R15', { TSH3: '5.0' });
     await pass(inner);
     await pass(inner);
@@ -1020,7 +1034,7 @@ await check('C2 different patient ids: held with the mismatch, nothing posted; F
   const G = new FakeLane('genx');
   H.add('P16', 'TSH3', 1601, { mrn: 'MRN-A', FName: 'ASHA', LName: 'PATEL' });
   G.add('P16', 'TSH3', 7601, { uhid: 'UH-B', patientName: 'RAVI SHAH' });
-  const { rt, inner } = runtime(spool, 'both', H, G);
+  const { rt, inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'P16', { TSH3: '1.0' });
   await pass(inner);
   const MSG = /patient differs between HINAI \(MRN-A\) and GenX \(UH-B\) for this barcode — not filed; correct it in HMIS/;
@@ -1065,7 +1079,7 @@ await check('C2 one lane gives no patient id: no check, files to both', async ()
   const G = new FakeLane('genx');
   H.add('P17', 'TSH3', 1701, { mrn: 'MRN-A' });
   G.add('P17', 'TSH3', 7701);
-  const { inner } = runtime(spool, 'both', H, G);
+  const { inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'P17', { TSH3: '1.0' });
   await pass(inner);
   assert.equal(H.postedFor('P17').length, 1);
@@ -1079,7 +1093,7 @@ await check('C2 same id, different case and spacing: no mismatch', async () => {
   const G = new FakeLane('genx');
   H.add('P18', 'TSH3', 1801, { mrn: 'uh10032026' });
   G.add('P18', 'TSH3', 7801, { uhid: ' UH10032026 ' });
-  const { inner } = runtime(spool, 'both', H, G);
+  const { inner } = await runtime(spool, 'both', H, G);
   stage(inner, 'P18', { TSH3: '1.0' });
   await pass(inner);
   assert.ok(complete(inner.staged.get('P18')), inner.staged.get('P18')!.lastError ?? '');

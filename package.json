@@ -63,6 +63,8 @@
     "dist:seal": "node scripts/make-dist.mjs --seal",
     "seal:password": "node scripts/make-seal-guard.mjs",
     "seal:guard": "node test/seal-guard.test.mjs",
+    "db": "tsx test/db.test.ts",
+    "retention": "tsx test/retention.test.ts",
     "deploy": "node scripts/deploy.mjs",
     "config:sample": "tsx scripts/make-config-sample.ts",
     "rerun-strip": "tsx test/rerun-strip.test.ts",
@@ -70,6 +72,7 @@
     "im:channels": "tsx test/im-channels.test.ts"
   },
   "dependencies": {
+    "@seald-io/nedb": "^4.1.2",
     "pino": "^9.5.0",
     "zod": "^4.6.7"
   },

@@ -293,7 +293,7 @@ function writeConfig(name: string, o: { orderPort: number; resultPort: number; a
     file,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(sub, 'spool'),
+      spoolDir: join(sub, 'spool'), database: { dir: join(sub, 'data') },
       hmis: {
         mode: 'both',
         both: ['hinai', 'genx'],
@@ -342,10 +342,9 @@ type LaneState = { filedAt: string | null; identifier: string | null; labResultI
 type StoredValue = { value: string; filedAt: string | null; lanes?: Partial<Record<'hinai' | 'genx', LaneState>> };
 type StoredSample = { lastError: string | null; values: Record<string, StoredValue> };
 let spoolOf = '';
-const stored = (barcode: string): StoredSample | null => {
-  const p = join(spoolOf, 'im', 'results', `${barcode}.json`);
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as StoredSample) : null;
-};
+// V2: the staged store is in the DB; read from whichever connector is active.
+const stored = (barcode: string): StoredSample | null =>
+  (((connector ?? connector2) as any)?.runtimes?.get('im')?.staged?.get(barcode) as StoredSample | undefined) ?? null;
 const hinaiFor = (b: string) => hinaiPosted.filter((r) => r.sampleId === b);
 const limsResults = (b: string) => limsCalls.filter((c) => c.path.endsWith('/connector/results') && c.body?.barcode === b);
 const limsAcks = (b: string) => limsCalls.filter((c) => c.path.endsWith('/connector/acknowledge') && (c.body?.barcodes ?? []).includes(b));

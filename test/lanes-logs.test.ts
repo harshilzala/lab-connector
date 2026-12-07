@@ -118,7 +118,7 @@ async function start(name: string, hmis: Record<string, unknown>, analyzers: unk
     file,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(root, 'spool'),
+      spoolDir: join(root, 'spool'), database: { dir: join(root, 'data') },
       hmis: {
         auditLog: join(logs, 'hmis.log'),
         ...hmis,
@@ -142,16 +142,18 @@ async function start(name: string, hmis: Record<string, unknown>, analyzers: unk
   return { name, logs, connector };
 }
 
-const files = (d: string) => (existsSync(d) ? readdirSync(d) : []);
-const hinaiFiles = (d: string) => files(d).filter((f) => /^hmis-\d{4}-\d{2}-\d{2}(\.\d+)?\.log$/.test(f));
-const genxFiles = (d: string) => files(d).filter((f) => /^hmis-genx-\d{4}-\d{2}-\d{2}(\.\d+)?\.log$/.test(f));
-const entries = (d: string, list: string[]) =>
-  list.flatMap((f) =>
-    readFileSync(join(d, f), 'utf8')
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((l) => JSON.parse(l) as { url: string; kind: string }),
-  );
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// V2: all HMIS transactions share the `hmislog` collection, tagged by lane.
+const rowsOf = async (run: Run, lane?: 'hinai' | 'genx') =>
+  (await (run.connector as any).db.collection('hmislog').find(lane ? { lane } : {})) as Array<{ url: string; kind: string; lane: string }>;
+const waitRows = async (what: string, run: Run, lane: 'hinai' | 'genx' | undefined, pred: (r: Array<{ url: string; kind: string }>) => boolean, ms = 20000) => {
+  const t0 = Date.now();
+  for (;;) {
+    if (pred(await rowsOf(run, lane))) return;
+    if (Date.now() - t0 > ms) throw new Error('timed out waiting for: ' + what);
+    await sleep(20);
+  }
+};
 
 const runs: Run[] = [];
 let failed = false;
@@ -166,43 +168,43 @@ try {
   runs.push(single, both, genxOnly, mixed);
 
   // ---- single hinai -----------------------------------------------------------
-  await until('single hinai: a query entry in hmis-<date>.log', () => entries(single.logs, hinaiFiles(single.logs)).some((e) => e.kind === 'query'));
+  await waitRows('single hinai: a query row tagged lane "hinai"', single, 'hinai', (r) => r.some((e) => e.kind === 'query'));
   {
-    const e = entries(single.logs, hinaiFiles(single.logs));
-    assert.ok(e.every((x) => x.url.startsWith(hinaiBase)), 'every entry is a HINAI call');
-    assert.deepEqual(genxFiles(single.logs), [], 'no hmis-genx file in a hinai-only process');
-    console.log('✓ single hinai: hmis-<date>.log only');
+    const h = await rowsOf(single, 'hinai');
+    assert.ok(h.every((x) => x.url.startsWith(hinaiBase)), 'every hinai-lane row is a HINAI call');
+    assert.equal((await rowsOf(single, 'genx')).length, 0, 'no genx-lane rows in a hinai-only process');
+    console.log('✓ single hinai: only lane "hinai" rows in db:hmislog');
   }
 
   // ---- both -------------------------------------------------------------------
-  await until('both: a hinai query entry', () => entries(both.logs, hinaiFiles(both.logs)).some((e) => e.kind === 'query'));
-  await until('both: a genx query entry', () => entries(both.logs, genxFiles(both.logs)).some((e) => e.kind === 'query'));
+  await waitRows('both: a hinai query row', both, 'hinai', (r) => r.some((e) => e.kind === 'query'));
+  await waitRows('both: a genx query row', both, 'genx', (r) => r.some((e) => e.kind === 'query'));
   {
-    const h = entries(both.logs, hinaiFiles(both.logs));
-    const g = entries(both.logs, genxFiles(both.logs));
-    assert.ok(h.every((x) => x.url.startsWith(hinaiBase)), `hmis-<date>.log holds HINAI calls only (${h.map((x) => x.url).join(', ')})`);
-    assert.ok(g.every((x) => x.url.startsWith(genxBase)), `hmis-genx-<date>.log holds GenX calls only (${g.map((x) => x.url).join(', ')})`);
-    console.log('✓ both: hinai -> hmis-<date>.log, genx -> hmis-genx-<date>.log, nothing crossed over');
+    const h = await rowsOf(both, 'hinai');
+    const g = await rowsOf(both, 'genx');
+    assert.ok(h.every((x) => x.url.startsWith(hinaiBase)), `lane "hinai" rows are HINAI calls only (${h.map((x) => x.url).join(', ')})`);
+    assert.ok(g.every((x) => x.url.startsWith(genxBase)), `lane "genx" rows are GenX calls only (${g.map((x) => x.url).join(', ')})`);
+    console.log('✓ both: hinai calls tagged "hinai", genx calls tagged "genx" — one collection, nothing crossed over');
   }
 
   // ---- genx is the only lane in the process ------------------------------------
-  await until('genx-only: a query entry in hmis-<date>.log', () => entries(genxOnly.logs, hinaiFiles(genxOnly.logs)).some((e) => e.kind === 'query'));
+  await waitRows('genx-only: a query row tagged lane "genx"', genxOnly, 'genx', (r) => r.some((e) => e.kind === 'query'));
   {
-    const e = entries(genxOnly.logs, hinaiFiles(genxOnly.logs));
-    assert.ok(e.every((x) => x.url.startsWith(genxBase)), 'the GenX calls are in hmis-<date>.log');
-    assert.deepEqual(genxFiles(genxOnly.logs), [], 'hmis.genx.auditLog is not used when GenX is the only lane');
-    console.log('✓ genx-only process: GenX keeps writing hmis-<date>.log, exactly as today');
+    const g = await rowsOf(genxOnly, 'genx');
+    assert.ok(g.every((x) => x.url.startsWith(genxBase)), 'the GenX calls are tagged lane "genx"');
+    assert.equal((await rowsOf(genxOnly, 'hinai')).length, 0, 'no hinai-lane rows when GenX is the only lane');
+    console.log('✓ genx-only process: GenX transactions tagged lane "genx"');
   }
 
   // ---- mixed: one analyzer per lane --------------------------------------------
-  await until('mixed: a hinai query entry', () => entries(mixed.logs, hinaiFiles(mixed.logs)).some((e) => e.kind === 'query'));
-  await until('mixed: a genx query entry', () => entries(mixed.logs, genxFiles(mixed.logs)).some((e) => e.kind === 'query'));
+  await waitRows('mixed: a hinai query row', mixed, 'hinai', (r) => r.some((e) => e.kind === 'query'));
+  await waitRows('mixed: a genx query row', mixed, 'genx', (r) => r.some((e) => e.kind === 'query'));
   {
-    const h = entries(mixed.logs, hinaiFiles(mixed.logs));
-    const g = entries(mixed.logs, genxFiles(mixed.logs));
+    const h = await rowsOf(mixed, 'hinai');
+    const g = await rowsOf(mixed, 'genx');
     assert.ok(h.every((x) => x.url.startsWith(hinaiBase)));
     assert.ok(g.every((x) => x.url.startsWith(genxBase)));
-    console.log('✓ mixed process (hinai analyzer + genx analyzer): GenX goes to hmis-genx-<date>.log');
+    console.log('✓ mixed process (hinai analyzer + genx analyzer): each lane tagged correctly');
   }
 } catch (err) {
   failed = true;

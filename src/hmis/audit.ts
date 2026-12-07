@@ -1,11 +1,12 @@
+import type { Collection } from '../db/index.js';
+import type { Lane } from './lanes.js';
 import type { Logger } from '../logger.js';
-import { DailyLogFile } from '../maintenance/daily-log.js';
 
 // =============================================================================
-// HMIS transaction log — one JSON line per call to the gateway.
+// HMIS transaction log — one row per call to the gateway.
 //
 // The main application log says what the connector DECIDED ("order download
-// sent", "results filed"). This file says what actually crossed the wire: the
+// sent", "results filed"). This one says what actually crossed the wire: the
 // URL, the request body, the HTTP status and the gateway's own response, for
 // every query, acknowledge and result upload.
 //
@@ -15,10 +16,11 @@ import { DailyLogFile } from '../maintenance/daily-log.js';
 // therefore carries an `outcome` verdict derived from the response body, not
 // from the transport.
 //
-// Format is line-delimited JSON, one file per calendar day —
-// logs\hmis-2026-09-07.log, see DailyLogFile — kept for retention.logDays
-// (30 at the Cancer site). A single barcode's whole history is therefore one
-// grep across the family:
+// V2: entries go to the `hmislog` collection in the embedded DB (src/db),
+// tagged with the `lane` that wrote them (hinai/genx/tatva) so the three
+// per-lane trails stay apart while sharing one store. This is the 30-day
+// evidence trail (retention.policies.hmislog). A barcode's whole history —
+// across lanes — is one query on `sampleId`, the DB equivalent of the old
 //   findstr LB2609020570 logs\hmis-*.log
 // =============================================================================
 
@@ -65,32 +67,37 @@ export interface HmisAuditEntry {
 }
 
 /** Bodies are normally tiny, but a stack trace or an HTML error page is not —
- *  cap what one entry can add so a failing gateway cannot fill the disk. */
+ *  cap what one entry can add so a failing gateway cannot bloat the datafile. */
 const MAX_FIELD_CHARS = 8000;
 
+/** A stored transaction: the entry plus the lane that wrote it. */
+export interface HmisAuditRow extends HmisAuditEntry {
+  lane: Lane;
+}
+
 export class HmisAudit {
-  private readonly file: DailyLogFile;
+  constructor(
+    private readonly col: Collection<HmisAuditRow>,
+    private readonly lane: Lane,
+    private readonly logger: Logger,
+  ) {}
 
-  /**
-   * @param base     configured file name, e.g. ./logs/hmis.log. Entries go to
-   *                 <stem>-YYYY-MM-DD.log beside it; the base itself is unused.
-   * @param maxBytes a day that grows past this continues in a numbered part —
-   *                 nothing is dropped, that is the retention sweeper's job.
-   */
-  constructor(base: string, logger: Logger, maxBytes = 10 * 1024 * 1024) {
-    this.file = new DailyLogFile(base, logger, maxBytes);
-  }
-
-  /** The file the next entry lands in — e.g. logs\hmis-2026-09-07.log */
-  currentPath(): string {
-    return this.file.currentPath();
+  /** A label for the start-up line, in place of the old file path. */
+  label(): string {
+    return `db:hmislog/${this.lane}`;
   }
 
   record(entry: HmisAuditEntry): void {
     // Never let an audit-write problem break a call that otherwise succeeded:
-    // the result upload matters more than its own log line. DailyLogFile
-    // swallows the write error and reports it on the application log.
-    this.file.append(JSON.stringify(entry, truncate));
+    // the result upload matters more than its own log line. Fire-and-forget,
+    // with any write fault reported on the application log — never thrown.
+    const row = JSON.parse(JSON.stringify({ ...entry, lane: this.lane }, truncate)) as HmisAuditRow;
+    void this.col.insert(row).catch((err: unknown) => {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'could not write an HMIS-log row',
+      );
+    });
   }
 }
 

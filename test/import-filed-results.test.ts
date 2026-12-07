@@ -2,6 +2,7 @@ import assert from 'node:assert';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openDb } from '../src/db/index.js';
 import { ResultStore, summarize } from '../src/results/store.js';
 import { importFiledFromAudit } from '../src/results/import-audit.js';
 import { DailyLogFile } from '../src/maintenance/daily-log.js';
@@ -24,7 +25,7 @@ import { assayKey } from '../src/codec/astm/records.js';
 const quiet = { child: () => quiet, info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {} } as any;
 const dir = mkdtempSync(join(tmpdir(), 'lab-audit-import-'));
 const logs = join(dir, 'logs');
-const store = new ResultStore(join(dir, 'results'), quiet);
+const store = new ResultStore(openDb(null, quiet).collection('results'), 'eci', quiet);
 
 const row = (sampleId: string, identifier: string, resultValue: string, labResultId: number) => ({
   sampleId, labServiceId: 4761, labResultId, equipmentId: 222778829, ipAddress: '10.20.1.54', portNo: '4001',
@@ -83,7 +84,7 @@ const run = () =>
     log: quiet,
   });
 
-const r1 = run();
+const r1 = await run();
 assert.equal(r1.uploads, 4, 'the 4 accepted ECi uploads in the window (not the 502, not ZHFC02, not the one before since)');
 assert.equal(r1.samples, 2, 'SF2609190004 and SF2609190014 gained values');
 assert.equal(r1.values, 2);
@@ -114,7 +115,7 @@ assert.equal(store.get('SF2609190017'), null, 'a 502 filed nothing');
 assert.equal(store.get('SF2609180001'), null, 'before since');
 assert.ok(!s4.values['32'], 'the 250 upload for the same barcode is not this analyzer');
 
-const r2 = run();
+const r2 = await run();
 assert.equal(r2.values, 0, 'second run adds nothing');
 assert.equal(r2.skipped, 3, 'everything is already held');
 console.log('✓ idempotent');
@@ -130,7 +131,7 @@ console.log('✓ the restored sample Forces like a live one');
 // at 12:36 on 19 Sep). The log carries no unit, the instrument does: the same
 // value with a unit is still the same value — it must stay filed, and learn
 // the unit, rather than be marked unfiled and posted again.
-const again = store.upsert(
+const again = await store.upsert(
   { equipmentId: 222778829, eqCode: 'ZYCAPIFC01', barcode: 'SF2609190004', results: [{ testCode: '075', value: '0.450', unit: 'ng/mL' }], messageId: 'resend' },
   '2026-09-19T12:36:26.000Z',
 );
@@ -139,7 +140,7 @@ assert.deepEqual(again.unchanged, ['075']);
 const s4b = store.get('SF2609190004')!;
 assert.equal(s4b.values['075']!.filedAt, '2026-09-19T07:00:00.000Z', 'still filed');
 assert.equal(s4b.values['075']!.unit, 'ng/mL', 'unit learned from the analyzer');
-const corrected = store.upsert(
+const corrected = await store.upsert(
   { equipmentId: 222778829, eqCode: 'ZYCAPIFC01', barcode: 'SF2609190004', results: [{ testCode: '075', value: '0.470', unit: 'ng/mL' }], messageId: 'rerun' },
 );
 assert.deepEqual(corrected.changed, ['075'], 'a different value is a rerun');
@@ -149,8 +150,8 @@ console.log('✓ an analyzer re-send of a restored value keeps it filed; a rerun
 // An aliased analyzer: the log holds HMIS's spelling, the store must hold the
 // instrument's, or the live "HGB" and a restored "HAEMOGLOBIN" would sit side
 // by side and Force would post the value twice.
-const h360 = new ResultStore(join(dir, 'results-h360'), quiet);
-const rh = importFiledFromAudit({
+const h360 = new ResultStore(openDb(null, quiet).collection('results'), 'h360', quiet);
+const rh = await importFiledFromAudit({
   store: h360,
   files: DailyLogFile.files(join(logs, 'hmis.log')),
   eqCodes: ['ZHFC03'],

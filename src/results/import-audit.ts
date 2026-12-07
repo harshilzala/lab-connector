@@ -69,7 +69,7 @@ interface FiledValue {
   labResultId: number | null;
 }
 
-export function importFiledFromAudit(opts: AuditImportOptions): AuditImportReport {
+export async function importFiledFromAudit(opts: AuditImportOptions): Promise<AuditImportReport> {
   const report: AuditImportReport = { uploads: 0, samples: 0, values: 0, skipped: 0 };
   const codes = new Set(opts.eqCodes.map((c) => c.trim().toUpperCase()));
   const canonical = opts.canonicalCode ?? ((id: string) => id);
@@ -140,7 +140,7 @@ export function importFiledFromAudit(opts: AuditImportOptions): AuditImportRepor
       byTs.set(entry[1].ts, list);
     }
     for (const [ts, entries] of [...byTs.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-      opts.store.upsert(
+      await opts.store.upsert(
         {
           equipmentId: opts.equipmentId,
           eqCode: opts.eqCodes[0] ?? '',
@@ -151,7 +151,7 @@ export function importFiledFromAudit(opts: AuditImportOptions): AuditImportRepor
         },
         ts,
       );
-      opts.store.markFiled(
+      await opts.store.markFiled(
         barcode,
         entries.map(([testCode, v]) => ({ testCode, identifier: v.identifier, labResultId: v.labResultId })),
         ts,

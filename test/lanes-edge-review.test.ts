@@ -230,7 +230,7 @@ function build(name: string, extra: Record<string, unknown> = {}) {
     file,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(root, name, 'unused'),
+      spoolDir: join(root, name, 'unused'), database: { dir: join(root, name, 'data') },
       retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(root, name, 'logs'), includeSpoolPending: true },
       admin: { host: '127.0.0.1', port: 1, authFile: join(root, name, 'auth.json') },
       autoCertify: { enabled: false, logFile: null },
@@ -319,6 +319,10 @@ await check('D2 filed > 0 with unmatched: only matched codes marked, line not ce
   assert.ok(!s.values.FT4!.lanes?.genx?.filedAt, `FT4 (unmatched) stays pending in GenX (${JSON.stringify(s.values.FT4!.lanes)})`);
   assert.equal(certifiedCount(501), 0, 'a line with an unmatched code is not certified');
   assert.equal(H.postedFor(B).length, 2, 'HINAI filed both, as before');
+  // GenX recorded FT4 as refused, retried every refusedRetryMs (5 min, see
+  // filer.ts). Backdate the refusal so the retry window has elapsed — this stays
+  // one fast test instead of a real-time wait — and the next pass re-posts FT4.
+  (s.values.FT4!.lanes!.genx as { refusedLastAt?: string }).refusedLastAt = new Date(0).toISOString();
   await pass(inner);
   const last = genxPostsFor(B).at(-1)!;
   assert.deepEqual(last.codes, ['FT4'], 'the unmatched code is retried, alone');
@@ -534,7 +538,7 @@ await check('D9 hmis.patientCheck false: different patient ids still file to bot
       f,
       JSON.stringify({
         logLevel: 'error',
-        spoolDir: join(root, name, 'spool'),
+        spoolDir: join(root, name, 'spool'), database: { dir: join(root, name, 'data') },
         retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(root, name, 'logs'), includeSpoolPending: true },
         admin: { host: '127.0.0.1', port: await freePort(), authFile: join(root, name, 'auth.json') },
         autoCertify: { enabled: false, logFile: null },

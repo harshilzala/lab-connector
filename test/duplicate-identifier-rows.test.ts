@@ -1,8 +1,6 @@
 import assert from 'node:assert';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { OrderStore } from '../src/orders/store.js';
+import { openDb } from '../src/db/index.js';
 import { toLisResultRows } from '../src/mapping/mapper.js';
 import type { HmisResultUpload, MirthAcknowledgeItem, PendingOrders } from '../src/types.js';
 
@@ -74,12 +72,13 @@ const pending = (rows: Array<[string, number]>): PendingOrders =>
     ackItems: rows.map(row),
   }) as unknown as PendingOrders;
 
-const dir = mkdtempSync(join(tmpdir(), 'lab-dup-ident-'));
-const store = new OrderStore(dir, quiet);
+const db = openDb(null, quiet);
+const store = new OrderStore(db.collection('orders'), 'test', quiet);
+await store.init();
 
 console.log('\n[1] Both rows of a shared identifier survive the store');
 {
-  const { order } = store.upsert(BARCODE, pending(OFFERED), 'poll');
+  const { order } = await store.upsert(BARCODE, pending(OFFERED), 'poll');
   assert.equal(order.rows.length, 26, `all 26 rows must be stored, got ${order.rows.length}`);
   const rbc = order.rows.filter((r) => r.identifier === 'RBC').map((r) => r.parameterId).sort();
   const wbc = order.rows.filter((r) => r.identifier === 'WBC').map((r) => r.parameterId).sort();
@@ -89,7 +88,7 @@ console.log('\n[1] Both rows of a shared identifier survive the store');
 
   // Whichever order the gateway shuffles them into.
   const reversed = [...OFFERED].reverse();
-  const again = store.upsert(BARCODE, pending(reversed), 'poll').order;
+  const again = (await store.upsert(BARCODE, pending(reversed), 'poll')).order;
   assert.equal(again.rows.length, 26, 'a reshuffled reply must not change the count');
   console.log(`  ${G} still 26 after the same reply arrives in the opposite order`);
 }
@@ -154,5 +153,5 @@ console.log('\n[3] With the smear rows excluded, RBC and WBC file against the CO
   assert.ok(byCode.has('HGB'));
 }
 
-rmSync(dir, { recursive: true, force: true });
+await db.close();
 console.log('\nduplicate-identifier-rows: all checks passed\n');

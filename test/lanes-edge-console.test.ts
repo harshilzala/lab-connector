@@ -189,7 +189,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     logLevel: 'error',
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     Force_Hmis: { password: 'force-me' },
     hmis: {
       mode: 'single',
@@ -223,10 +223,9 @@ writeFileSync(
   }),
 );
 type Stored = { lastError: string | null; values: Record<string, { filedAt: string | null; lanes?: Record<string, { filedAt: string | null; skipped?: string }> }> };
-const stored = (b: string): Stored | null => {
-  const p = join(dir, 'spool', 'im', 'results', `${b}.json`);
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as Stored) : null;
-};
+// V2: the staged store is in the DB; read from the running connector's store.
+const stored = (b: string): Stored | null =>
+  ((connector as any)?.runtimes?.get('im')?.staged?.get(b) as Stored | undefined) ?? null;
 const hinaiFor = (b: string) => hinaiPosted.filter((r) => r.sampleId === b);
 const genxFor = (b: string) => genxFiled.filter((r) => r.accessionNumber === 'ACC' + b);
 

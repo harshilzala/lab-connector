@@ -111,7 +111,7 @@ try {
     cfgFile,
     JSON.stringify({
       logLevel: 'error',
-      spoolDir: join(dir, 'spool-a'),
+      spoolDir: join(dir, 'spool-a'), database: { dir: join(dir, 'data') },
       hmis: {
         auditLog: null,
         mode: 'both',
@@ -251,7 +251,7 @@ try {
     cfgSingleFile,
     JSON.stringify({
       hmis: { auditLog: null, baseUrl: 'http://127.0.0.1:1/portal' },
-      spoolDir: join(dir, 'spool-b'),
+      spoolDir: join(dir, 'spool-b'), database: { dir: join(dir, 'data') },
       analyzers: [
         {
           id: 'chem2',
@@ -390,7 +390,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     logLevel: 'error',
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     hmis: {
       mode: 'single',
       use: 'hinai',

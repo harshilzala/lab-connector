@@ -135,7 +135,7 @@ writeFileSync(
   cfgFile,
   JSON.stringify({
     logLevel: 'error',
-    spoolDir: join(dir, 'spool'),
+    spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') },
     hmis: {
       baseUrl: `http://127.0.0.1:${hmisPort}/portal`,
       siteIds: ['2'],
@@ -355,7 +355,7 @@ try {
       join(dir, 'single.json'),
       JSON.stringify({
         hmis: { baseUrl: 'http://127.0.0.1:1/x', auditLog: null },
-        spoolDir: join(dir, 'spool-single'),
+        spoolDir: join(dir, 'spool-single'), database: { dir: join(dir, 'data') },
         retention: { days: 7, logDays: 30, sweepIntervalHours: 6, logDir: join(dir, 'logs'), includeSpoolPending: true },
         admin: { host: '127.0.0.1', port: await freePort(), authFile: join(dir, 'admin-auth-2.json') },
         analyzers: [{ id: 'plain', equipmentCode: 'MGAPI1000', protocol: 'astm', transport: { type: 'tcp', mode: 'server', host: '127.0.0.1', port: await freePort() } }],

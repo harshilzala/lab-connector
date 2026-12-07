@@ -64,7 +64,7 @@ const sorted = (l: readonly string[]) => [...l].sort();
 let n = 0;
 const load = (raw: Record<string, unknown>): AppConfig => {
   const p = join(dir, `c${++n}.json`);
-  writeFileSync(p, JSON.stringify({ logLevel: 'error', spoolDir: join(dir, 'spool'), ...raw }));
+  writeFileSync(p, JSON.stringify({ logLevel: 'error', spoolDir: join(dir, 'spool'), database: { dir: join(dir, 'data') }, ...raw }));
   return loadConfig(p);
 };
 const HINAI = { baseUrl: 'http://127.0.0.1:1/portal', siteIds: ['2'], resultsPath: '/mirth/labresult' };

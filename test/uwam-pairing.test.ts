@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '../src/logger.js';
 import { toLisResultRows } from '../src/mapping/mapper.js';
+import { openDb } from '../src/db/index.js';
 import { ResultStore } from '../src/results/store.js';
 import { StagedFiler } from '../src/results/filer.js';
 import type { HmisResultUpload, LisInboundResultRow, MirthAcknowledgeItem } from '../src/types.js';
@@ -43,7 +44,7 @@ const check = (ok: boolean, msg: string) => {
 const dir = mkdtempSync(join(tmpdir(), 'uwam-pairing-'));
 const log = logger.child({ test: 'uwam-pairing' });
 log.level = 'silent';
-const store = new ResultStore(join(dir, 'results'), log);
+const store = new ResultStore(openDb(null, log).collection('results'), 'uwam', log);
 
 // ---- a fake HMIS ------------------------------------------------------------
 const orders = new Map<string, MirthAcknowledgeItem[]>();
@@ -127,14 +128,14 @@ const A = 'LB2609190001';
 fullOrder(A);
 reset();
 
-store.upsert(message(A, 'UF-4000', PARTICLES));
+await store.upsert(message(A, 'UF-4000', PARTICLES));
 let r = await filer.run('message', A);
 check(r.held === 1 && r.filed === 0, 'the UF-4000 half alone is held, not filed');
 check(posted.length === 0, 'nothing was posted to HMIS while the strip half is missing');
 check(lookups.length === 0, 'HMIS was not even asked for the order while the sample is held');
 check((store.get(A)?.lastError ?? '').includes('UC-3500'), 'the console says which instrument the sample is waiting for');
 
-store.upsert(message(A, 'UC-3500', STRIP));
+await store.upsert(message(A, 'UC-3500', STRIP));
 r = await filer.run('message', A);
 check(r.filed === 1 && r.held === 0, 'the sample files once the UC-3500 half arrives');
 check(posted.length === 1, 'both halves went to HMIS in ONE post, not two');
@@ -150,7 +151,7 @@ reset();
 
 // Received eleven minutes ago: past the ten-minute pairing window.
 const elevenMinAgo = new Date(Date.now() - 11 * 60_000).toISOString();
-store.upsert(message(B, 'UF-4000', PARTICLES), elevenMinAgo);
+await store.upsert(message(B, 'UF-4000', PARTICLES), elevenMinAgo);
 r = await filer.run('timer');
 check(r.filed === 1 && r.held === 0, 'after maxWaitMs the sample files without its partner');
 check(posted[0]?.length === 3, 'it filed exactly the half it actually has');
@@ -159,7 +160,7 @@ check(posted[0]?.length === 3, 'it filed exactly the half it actually has');
 const C = 'LB2609190003';
 fullOrder(C);
 reset();
-store.upsert(message(C, 'UF-4000', PARTICLES));
+await store.upsert(message(C, 'UF-4000', PARTICLES));
 r = await filer.run('timer');
 check(r.held === 1 && posted.length === 0, 'inside the window the same sample is still held');
 
@@ -172,19 +173,19 @@ const G = 'LB2609190007';
 fullOrder(G);
 reset();
 const sevenHoursAgo = new Date(Date.now() - 7 * 60 * 60_000).toISOString();
-store.upsert(message(G, 'UF-4000', PARTICLES), sevenHoursAgo);
+await store.upsert(message(G, 'UF-4000', PARTICLES), sevenHoursAgo);
 r = await noBackstop.run('timer', G);
 check(r.held === 1 && r.filed === 0, 'with maxWaitMs null a seven-hour-old half is still held');
 check(posted.length === 0 && lookups.length === 0, 'nothing posted and HMIS not asked while it waits');
 
-store.upsert(message(G, 'UC-3500', STRIP));
+await store.upsert(message(G, 'UC-3500', STRIP));
 r = await noBackstop.run('message', G);
 check(r.filed === 1 && posted.length === 1 && posted[0]?.length === 6, 'the partner arriving still files the whole panel at once');
 
 const H = 'LB2609190008';
 fullOrder(H);
 reset();
-store.upsert(message(H, 'UF-4000', PARTICLES), sevenHoursAgo);
+await store.upsert(message(H, 'UF-4000', PARTICLES), sevenHoursAgo);
 r = await noBackstop.run('operator', H);
 check(r.filed === 1 && posted[0]?.length === 3, 'the operator "file now" is the only way a lone half leaves the queue');
 
@@ -203,7 +204,7 @@ const D = 'CH2609190004';
 orders.set(D, [row(D, 'WBC', 7), row(D, 'HGB', 8)]);
 reset();
 const plain = makeFiler(null);
-store.upsert({
+await store.upsert({
   equipmentId: 1,
   eqCode: 'ZHPN001',
   barcode: D,
@@ -221,7 +222,7 @@ check(r.filed === 1 && r.held === 0, 'an analyzer with no pairing rule files on 
 const E = 'LB2609190005';
 orders.set(E, [row(E, 'RBC', 9)]);
 reset();
-store.upsert({
+await store.upsert({
   equipmentId: 1,
   eqCode: 'EC022',
   barcode: E,
@@ -235,7 +236,7 @@ check(r.filed === 1 && r.held === 0, 'a value that names no instrument is never 
 // 6 — a rerun of one half after the sample filed does not re-open the wait
 // =============================================================================
 reset();
-store.upsert(message(A, 'UF-4000', [['RBC', '61.4']]));
+await store.upsert(message(A, 'UF-4000', [['RBC', '61.4']]));
 r = await filer.run('message', A);
 check(r.filed === 1 && r.held === 0, 'a corrected UF-4000 value files at once — the strip half already came');
 check(

@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { logger } from '../src/logger.js';
 import { toLisResultRows } from '../src/mapping/mapper.js';
 import { compileCompletion } from '../src/results/complete.js';
+import { openDb } from '../src/db/index.js';
 import { ResultStore, summarize } from '../src/results/store.js';
 import { StagedFiler } from '../src/results/filer.js';
 import type { HmisResultUpload, LisInboundResultRow, MirthAcknowledgeItem } from '../src/types.js';
@@ -66,7 +67,7 @@ for (const [bad, why] of [
 const dir = mkdtempSync(join(tmpdir(), 'completion-'));
 const log = logger.child({ test: 'completion' });
 log.level = 'silent';
-const store = new ResultStore(join(dir, 'results'), log);
+const store = new ResultStore(openDb(null, log).collection('results'), 'h360', log);
 
 const orders = new Map<string, MirthAcknowledgeItem[]>();
 const row = (barcode: string, identifier: string, labResultId: number): MirthAcknowledgeItem => ({
@@ -124,7 +125,7 @@ const FULL71 = complete('SF0071', today)!;
 
 // ---- 2) short id with an order under the full barcode: moved and filed ------
 orders.set(FULL64, [row(FULL64, 'WBC', 1), row(FULL64, 'HAEMOGLOBIN', 2)]);
-store.upsert(upload('SF0064', { WBC: '6.1', HGB: '13.2' }), new Date().toISOString());
+await store.upsert(upload('SF0064', { WBC: '6.1', HGB: '13.2' }), new Date().toISOString());
 await filer.run('arrival', 'SF0064');
 check(store.get('SF0064') === null, 'the short id no longer exists as a staged sample');
 const moved = store.get(FULL64);
@@ -136,7 +137,7 @@ check(liveLookups.length === 0, 'no live lookup was needed — the order was cac
 // ---- 3) + 4) short id with NO order: waits, and the live lookup targets the full barcode
 posted = [];
 liveLookups = [];
-store.upsert(upload('SF0071', { WBC: '5.0' }), new Date().toISOString());
+await store.upsert(upload('SF0071', { WBC: '5.0' }), new Date().toISOString());
 await filer.run('arrival', 'SF0071');
 check(store.get('SF0071') !== null && store.get(FULL71) === null, 'no order under the full barcode → stays under SF0071, nothing moved');
 check(posted.length === 0, 'nothing posted');
@@ -152,10 +153,10 @@ check(store.get(FULL71)?.rekeyedFrom === 'SF0071' && posted.length === 1, 'once 
 
 // ---- 5) an operator re-key is never completed again --------------------------
 posted = [];
-store.upsert(upload('SF0080', { WBC: '4.4' }), new Date().toISOString());
+await store.upsert(upload('SF0080', { WBC: '4.4' }), new Date().toISOString());
 const yesterday = 'SF2609010080';
 orders.set(yesterday, [row(yesterday, 'WBC', 4)]);
-store.rekey('SF0080', yesterday); // operator: "that tube is from the 1st"
+await store.rekey('SF0080', yesterday); // operator: "that tube is from the 1st"
 await filer.run('arrival', yesterday);
 check(store.get(yesterday)?.rekeyedFrom === 'SF0080' && posted.length === 1, 'the operator\'s re-key stands and files');
 check(!posted[0]!.some((r) => r.sampleId !== yesterday), 'filed under the operator\'s barcode, not a rebuilt one');
@@ -163,7 +164,7 @@ check(!posted[0]!.some((r) => r.sampleId !== yesterday), 'filed under the operat
 // ---- 6) ids not of the short shape are untouched ----------------------------
 posted = [];
 liveLookups = [];
-store.upsert(upload('NARAYAN', { WBC: '7.7' }), new Date().toISOString());
+await store.upsert(upload('NARAYAN', { WBC: '7.7' }), new Date().toISOString());
 await filer.run('arrival', 'NARAYAN');
 check(store.get('NARAYAN') !== null && liveLookups[0] === 'NARAYAN', 'a name is looked up as itself and waits for a re-key');
 
