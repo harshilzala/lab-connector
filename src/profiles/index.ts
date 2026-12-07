@@ -905,6 +905,20 @@ const SYSMEX_UWAM: AnalyzerProfile = {
 // interpretation rows — and with the H360's ["NM"] those would be dropped
 // on arrival. A value still files only against a pending row HMIS raised
 // for that barcode and that identifier.
+const IMMUCOR_NEO_IRIS: AnalyzerProfile = {
+  description: 'Immucor NEO Iris blood bank analyzer, ASTM LIS2-A2 records in result files on a Windows share; results only',
+  defaults: {
+    protocol: 'neo-iris',
+    transport: { type: 'folder', pattern: '\\.txt$', pollMs: 5000, settleMs: 3000 },
+    sendDemographics: false,
+    hostQuery: false,
+    orderPoll: { enabled: true, download: false },
+    filing: { mode: 'staged' },
+    qc: { sampleIdPrefixes: ['QC', 'QC-', 'CTRL', 'CONTROL', '$'] },
+    allowTestCodes: ['ABO', 'RH', 'ABScr'],
+  },
+};
+
 const IM_MIDDLEWARE: AnalyzerProfile = {
   description: 'IM instrument middleware (chemistry / immunoassay line), HL7 over MLLP on two channels — orders PUSHED to it as ORM^O01 (IM listens on 10011, the connector dials), results RECEIVED from it as ORU^R01 (the connector listens on 10012, IM dials)',
   defaults: {
@@ -959,6 +973,7 @@ export const PROFILE_LIBRARY = {
   'sysmex-uf5000': SYSMEX_UF4000,
   'sysmex-uc3500': SYSMEX_UC3500,
   'sysmex-uwam': SYSMEX_UWAM,
+  'immucor-neo-iris': IMMUCOR_NEO_IRIS,
   im: IM_MIDDLEWARE,
 } as const satisfies Record<string, AnalyzerProfile>;
 

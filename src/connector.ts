@@ -75,6 +75,7 @@ export class Connector implements AdminBackend {
         pendingPath: cfg.hmis.pendingPath,
         acknowledgePath: cfg.hmis.acknowledgePath,
         resultsPath: cfg.hmis.resultsPath,
+        uniqueIdentifier: cfg.hmis.uniqueIdentifier,
         timeoutMs: cfg.hmis.timeoutMs,
         tlsRejectUnauthorized: cfg.hmis.tlsRejectUnauthorized,
         logger: logger.child({ mod: 'hmis' }),

@@ -80,6 +80,10 @@ export interface DialectProfile {
   /** Build the O-record specimen field of a QUERY REPLY from the barcode and
    *  the instrument's own field. Takes precedence over echoQuerySpecimenId. */
   replySpecimenId?(sampleId: string, specimenIdField: string, d: Delimiters): string;
+  /** Turn the HMIS specimen type into the instrument's own specimen code for
+   *  the `$specimen` placeholder. Given the tube's specimen type and, when
+   *  known, every specimen type on the tube. Unset: the HMIS text as-is. */
+  specimenCode?(specimenType: string | null, specimens: readonly string[]): string;
   readonly terminator: FieldMap;
   /** One O record per assay, vs one O carrying every assay for the tube. */
   readonly orderPerTest: boolean;
@@ -216,6 +220,56 @@ const vitrosDilutionCode: TestIdCodec = {
       `${VITROS_MANUAL_DILUTION}+${codes.map((c) => `${bareVitrosCode(c)}+${VITROS_TEST_DILUTION}`).join(d.repeat)}`,
     ].join(d.component),
   decode: bareVitrosCode,
+};
+
+/**
+ * "^^^1.0000+032+1.0\035+1.0" — the VITROS 5600 shape. Same grammar as the
+ * ECi codec above, but the 5600 is sent a 4-decimal manual dilution and a
+ * "1.0" per-assay dilution, as the legacy Middleware.exe downloads it
+ * (OCD5600_Upload.txt). Results decode to the bare assay code either way.
+ */
+const vitros5600Code: TestIdCodec = {
+  encode: (codes, d) =>
+    ['', '', '', `1.0000+${codes.map((c) => `${bareVitrosCode(c)}+1.0`).join(d.repeat)}`].join(d.component),
+  decode: bareVitrosCode,
+};
+
+/** HMIS specimen text → VITROS 5600 specimen code (O field 16).
+ *  2 CSF · 3 urine · 4 EDTA · 5 serum / fluoride / fluid (the default) ·
+ *  6 plasma / citrate / heparin. A tube that carries any serum-type specimen
+ *  is sent as 5. */
+function vitros5600SpecimenCode(specimenType: string | null, specimens: readonly string[]): string {
+  const one = (s: string): string => {
+    const u = s.toUpperCase();
+    if (u.includes('CSF')) return '2';
+    if (u.includes('URINE')) return '3';
+    if (u.includes('EDTA')) return '4';
+    if (/SERUM|FLUORIDE|FLORIDE|FLUID/.test(u)) return '5';
+    if (/PLASMA|CITRATE|HEPARIN/.test(u)) return '6';
+    return '5';
+  };
+  const codes = (specimens.length ? specimens : [specimenType ?? '']).map(one);
+  return codes.includes('5') ? '5' : codes[0] ?? '5';
+}
+
+/** Sysmex CA-600: result code → the code the analyzer is ordered with. PT is
+ *  reported as 041/042/043/044 and ordered as 040; APTT 051 → 050; Fbg
+ *  061/062 → 060. Anything else is passed through as-is. */
+const CA600_ORDER_CODES: Readonly<Record<string, string>> = {
+  '040': '040', '041': '040', '042': '040', '043': '040', '044': '040',
+  '050': '050', '051': '050',
+  '060': '060', '061': '060', '062': '060',
+};
+
+/** "^^^040^^100\^^^050^^100" — one de-duplicated, sorted order code per
+ *  assay, as the legacy middleware's Send_Test.txt answered the CA-600. */
+const sysmexCaCode: TestIdCodec = {
+  encode: (codes, d) =>
+    [...new Set(codes.map((c) => CA600_ORDER_CODES[c.trim()] ?? c.trim()))]
+      .sort()
+      .map((c) => ['', '', '', c, '', '100'].join(d.component))
+      .join(d.repeat),
+  decode: (component) => component.trim(),
 };
 
 // -----------------------------------------------------------------------------
@@ -417,6 +471,77 @@ export const ASTM_DIALECT_LIBRARY = {
     orderPerTest: false,
     timestamp: 'datetime',
     tests: sysmexCsCode(),
+  },
+
+  /**
+   * Ortho/QuidelOrtho VITROS 5600 (both Vadodara 5600s, and the 4600 on the
+   * same dialect). Copied from the legacy Middleware.exe downloads the
+   * analyzers have been accepting (OCD5600_Upload.txt, May–Nov 2026):
+   *
+   *   H|\^&|||<sender>||||||||LIS2-A|<ts14>
+   *   P|1|
+   *   O|1|<sample>||^^^1.0000+032+1.0\035+1.0|R||||||N||||5||||||||||F
+   *   L|1|N
+   *
+   * The P record never carries demographics. Field 16 is the VITROS specimen
+   * code (see vitros5600SpecimenCode) and report type is "F", not "O".
+   */
+  'vitros-5600': {
+    label: 'Ortho/QuidelOrtho VITROS 5600',
+    confirmedBy: 'legacy Middleware.exe downloads at Zydus Vadodara (OCD5600_Upload.txt, both 5600s, May–Nov 2026)',
+    header: { 0: 'H', 1: '$delims', 4: '$sender', 12: 'LIS2-A', 13: '$stamp' },
+    patient: { 0: 'P', 1: '$seq', 2: '' },
+    patientAnonymous: { 0: 'P', 1: '$seq', 2: '' },
+    order: { 0: 'O', 1: '$seq', 2: '$sample', 4: '$tests', 5: '$priority', 11: 'N', 15: '$specimen', 25: 'F' },
+    specimenCode: vitros5600SpecimenCode,
+    terminator: { 0: 'L', 1: '1', 2: 'N' },
+    orderPerTest: false,
+    timestamp: 'datetime',
+    tests: vitros5600Code,
+  },
+
+  /**
+   * Sysmex CA-600 coagulation — host-query mode. Result upload captured from
+   * the Vadodara CA-600 00-30 (2026-11-02/03); the query reply is copied from
+   * the legacy middleware (Send_Test.txt):
+   *
+   *   CA → LIS  Q|1|000013^01^   ZV2612020387^B||^^^040^PT T    \^^^050^…
+   *   LIS → CA  H|\^&|||HostName^^^^|||||CA-600
+   *             O|1|000013^01^ZV2612020387^C||^^^040^^100\^^^050^^100|R|20110329211501|||||N
+   *   CA → LIS  O|1||000013^01^   ZV2612020387^B^||R||||||N
+   *             R|1|^^^041^PT T    ^1…
+   *
+   * The barcode is the THIRD component of the specimen field: Q field 3, and
+   * O field 4 on results (O field 3 is empty). The reply keeps the rack and
+   * position, trims the barcode, and marks it "C". The fixed 2011 date in O
+   * field 7 is what the legacy middleware always sent; the CA-600 accepts it.
+   */
+  'sysmex-ca': {
+    label: 'Sysmex CA-600 coagulation',
+    confirmedBy: 'Result upload captured from the Vadodara CA-600 00-30, 2026-11-02/03; query reply copied from the legacy middleware (Send_Test.txt)',
+    header: { 0: 'H', 1: '$delims', 4: 'HostName^^^^', 9: 'CA-600' },
+    patient: { 0: 'P', 1: '$seq' },
+    patientAnonymous: { 0: 'P', 1: '$seq' },
+    order: { 0: 'O', 1: '$seq', 2: '$sample', 4: '$tests', 5: '$priority', 6: '20110329211501', 11: 'N' },
+    echoQuerySpecimenId: true,
+    // O: field 3 first (the ASTM default); only when it is empty, the 3rd
+    // component of field 4. Q: the 3rd component of field 3.
+    specimenId: (f, record, d) => {
+      if (record === 'O' && (f[2] ?? '').split(d.component)[0]?.trim()) return null;
+      const field = record === 'Q' ? f[2] : f[3];
+      const c = (field ?? '').split(d.component);
+      const id = record === 'Q' ? c[2]?.trim() || c.find((x) => x.trim())?.trim() : c[2]?.trim();
+      return id || null;
+    },
+    replySpecimenId: (sampleId, specimenIdField, d) => {
+      const c = specimenIdField.split(d.component);
+      if (c.length < 3) return sampleId;
+      return [c[0]?.trim() ?? '', c[1]?.trim() ?? '', c[2]?.trim() || sampleId, 'C'].join(d.component);
+    },
+    terminator: { 0: 'L', 1: '1', 2: 'N' },
+    orderPerTest: false,
+    timestamp: 'datetime',
+    tests: sysmexCaCode,
   },
 } as const satisfies Record<string, DialectProfile>;
 

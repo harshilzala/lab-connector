@@ -11,7 +11,7 @@ import type { EventEmitter } from 'node:events';
 //   'error'   (err: Error)
 // =============================================================================
 export interface Transport extends EventEmitter {
-  readonly kind: 'tcp' | 'serial';
+  readonly kind: 'tcp' | 'serial' | 'folder';
   readonly connected: boolean;
   /** TCP server mode: the listener is up and an analyzer may dial in at any
    *  moment. Distinguishes "waiting for the instrument" (normal between

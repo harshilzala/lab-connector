@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
+import { renameSyncRetry } from './fs-retry.js';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from '../logger.js';
 
@@ -129,7 +130,7 @@ export class SpoolQueue<T> {
   /** Move a failed item back to pending (admin "retry" action). */
   requeueFailed(id: string): boolean {
     try {
-      renameSync(join(this.failedDir, `${id}.json`), join(this.pendingDir, `${id}.json`));
+      renameSyncRetry(join(this.failedDir, `${id}.json`), join(this.pendingDir, `${id}.json`));
       queueMicrotask(() => this.drain());
       return true;
     } catch {
@@ -204,7 +205,7 @@ export class SpoolQueue<T> {
   private writeAtomic(dir: string, id: string, env: SpoolEnvelope<T>): void {
     const tmp = join(dir, `.${id}.tmp`);
     writeFileSync(tmp, JSON.stringify(env), 'utf8');
-    renameSync(tmp, join(dir, `${id}.json`));
+    renameSyncRetry(tmp, join(dir, `${id}.json`));
   }
 
   /** Deletes the file; returns whether it was there to delete. */

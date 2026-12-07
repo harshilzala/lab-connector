@@ -385,7 +385,7 @@ export function buildOrderMessage(
         $sample: sample,
         $tests: fmt.tests.encode(codes, d),
         $priority: o.priority ?? 'R',
-        $specimen: o.specimenType ?? '',
+        $specimen: fmt.specimenCode ? fmt.specimenCode(o.specimenType ?? null, []) : o.specimenType ?? '',
       }, d);
 
     if (fmt.orderPerTest) {

@@ -1,4 +1,5 @@
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { renameSyncRetry } from './fs-retry.js';
 
 /**
  * Text of small JSON state files, kept in memory and checked against the
@@ -62,7 +63,7 @@ export class FileTextCache {
   write(path: string, text: string): void {
     const tmp = `${path}.tmp`;
     writeFileSync(tmp, text, 'utf8');
-    renameSync(tmp, path);
+    renameSyncRetry(tmp, path);
     this.remember(path, text);
   }
 

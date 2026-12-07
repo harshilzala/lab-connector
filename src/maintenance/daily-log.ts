@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { renameSyncRetry } from '../queue/fs-retry.js';
 import { basename, dirname, extname, join } from 'node:path';
 import type { Logger } from '../logger.js';
 
@@ -131,7 +132,7 @@ export class DailyLogFile {
       const part = join(this.dir, `${this.stem}-${this.dayKey}.${n}${this.ext}`);
       if (existsSync(part)) continue;
       try {
-        renameSync(this.active, part);
+        renameSyncRetry(this.active, part);
       } catch {
         /* another process holds it — keep appending to the same file */
       }
