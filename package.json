@@ -62,6 +62,7 @@
     "dist": "node scripts/make-dist.mjs",
     "dist:seal": "node scripts/make-dist.mjs --seal",
     "deploy": "node scripts/deploy.mjs",
+    "config:sample": "tsx scripts/make-config-sample.ts",
     "rerun-strip": "tsx test/rerun-strip.test.ts",
     "im:orders": "tsx test/im-order-push.test.ts",
     "im:channels": "tsx test/im-channels.test.ts"
