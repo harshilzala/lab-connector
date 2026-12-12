@@ -186,6 +186,21 @@ const MINDRAY_BC6000: AnalyzerProfile = {
 // answered ORR^O02 with the Test Mode (hl7.queryStyle "mindray-orm"). In the
 // legacy capture (Aug–Nov 2026) every one of 33 341 queries was answered AA,
 // 33 207 with CBC+DIFF and 134 with CBC.
+//
+// Re-checked against the whole capture (C:\lab\old\BC6200\BC6200.txt,
+// 2026-08-05 → 2026-12-13: 41 519 ORM, 42 845 ORR — all AA, 42 678 CBC+DIFF /
+// 167 CBC — 45 285 ORU, 47 426 ACK^R01). The ORU carries ~75 NM codes (Test
+// Mode CBC+DIFF, CBC+DIFF+RET, CBC); HMIS registers only some of them for the
+// BC-6200 (EC011 pending rows: CBC service 3141 = 22 rows on every one of
+// 237 samples, Reticulocyte Count 290 = 4 rows),
+// so — as on the BC-6000 — the interface is held to an allow-list. The CBC
+// service also carries SpecialistMessages / Remark (ST, never filed: NM only)
+// which the allow-list keeps out of the "waiting" count. RET is registered in
+// HMIS under the analyzer's OBX-3.1 codes (14196-0, 4679, 10043, 10041) and
+// "RDW-CV" as "RDWC": those are site aliases (config.json testCodeAliases).
+// Service 3141 is the group CBC service that also holds the peripheral-smear
+// rows WBC / RBC / PLATELET (parameterIds 2166 / 2152 / 2162) a count must
+// never file into — see the Erba H360 note below; same exclusion here.
 const MINDRAY_BC6200: AnalyzerProfile = {
   description: 'Mindray BC-6200 haematology analyzer via LabXpert, HL7 v2.3.1 over MLLP; dials the LIS and queries each tube (ORM^O01 → ORR^O02)',
   defaults: {
@@ -197,6 +212,17 @@ const MINDRAY_BC6200: AnalyzerProfile = {
     filing: { mode: 'staged' },
     fillMissingOrderRows: true,
     qc: { sampleIdPrefixes: ['QC', 'QC-', 'CTRL', 'CONTROL', '$'] },
+    excludeParameterIds: [2166, 2152, 2162],
+    // Exactly what HMIS registers for the BC-6200 (EC011): the 20 numeric
+    // rows of CBC 3141 and the 4 of Reticulocyte Count 290. There is no
+    // MON#, BAS#, PDW or PCT row, so those are not interfaced.
+    allowTestCodes: [
+      'WBC', 'RBC', 'HGB', 'HCT', 'MCV', 'MCH', 'MCHC', 'RDW-CV', 'PLT', 'MPV',
+      'NEU%', 'LYM%', 'MON%', 'EOS%', 'BAS%',
+      'NEU#', 'LYM#', 'EOS#',
+      'IMG%', 'NRBC%',
+      'RET#', 'RET%', 'RHE', 'IPF',
+    ],
     ignoreTestCodes: [],
     testCodeScale: {},
     hl7: {

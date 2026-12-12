@@ -546,6 +546,16 @@ export class Hl7Link extends EventEmitter implements ProtocolLink {
    *
    * Test Mode: CBC+DIFF when any differential parameter is pending for the
    * tube, CBC when only the count is — the legacy interface's choice.
+   *
+   * Patient, as the legacy interface wrote it (C:\lab\old\BC6200\BC6200.txt,
+   * 42 845 replies Aug–Dec 2026): the name first-name first
+   * ("^AKASH  D SACHWANI", never more than 20 characters), and for a tube
+   * with no patient (4 483 replies)
+   * the barcode in PID-3, the placeholder name "Smear" and an empty Age with
+   * no unit:
+   *
+   *   PID|1||HE2612130079^^^^||^Smear|||
+   *   OBX|5|NM|30525-0^Age^LN||||||||F
    */
   private async sendMindrayReply(ctx: QueryContext, order: OrderDownload | null): Promise<void> {
     const f = ctx.encoding.field;
@@ -586,13 +596,16 @@ export class Hl7Link extends EventEmitter implements ProtocolLink {
     }
 
     const p = order?.patient ?? null;
-    const name = p ? [p.lastName, p.firstName, p.middleName].filter((x) => x && x.trim()).join(' ') : '';
+    // At most 20 characters: no legacy reply carried a longer name (17 743 of
+    // 38 362 named replies are cut at exactly 20, "MANSI RAKESHBHAI PAT").
+    const name = p ? [p.firstName, p.middleName, p.lastName].filter((x) => x && x.trim()).join(' ').slice(0, 20) : '';
     const sex = p?.sex === 'M' ? 'Male' : p?.sex === 'F' ? 'Female' : '';
     const age = ageInYears(p?.birthDate ?? null);
+    const pid = p?.patientId || (p ? '' : sid);
     const segs = [
       msh,
       ['MSA', 'AA', ctx.controlId].join(f),
-      ['PID', '1', '', `${p?.patientId ?? ''}^^^^`, '', `^${name}`, '', '', sex].join(f),
+      ['PID', '1', '', `${pid}^^^^`, '', `^${name || (p ? '' : 'Smear')}`, '', '', sex].join(f),
       'PV1|1|HM^001|||||||||||||||||',
       ['ORC', 'AF', sid, '', '', ''].join(f),
       `OBR|1|${sid}||||20060506||||TECH|||DiagnoseContent....|20060504||||||||20080821||HM||||Validator||||Operator`,
@@ -600,7 +613,7 @@ export class Hl7Link extends EventEmitter implements ProtocolLink {
       'OBX|2|IS|08002^Blood Mode^99MRC||W||||||F',
       `OBX|3|IS|08003^Test Mode^99MRC||${testMode}||||||F`,
       'OBX|4|IS|01002^Ref Group^99MRC||||||||F',
-      `OBX|5|NM|30525-0^Age^LN||${age}|yr|||||F`,
+      `OBX|5|NM|30525-0^Age^LN||${age}|${age ? 'yr' : ''}|||||F`,
       'OBX|6|ST|01001^Remark^99MRC||||||||F',
     ];
     const text = segs.join('\r') + '\r';

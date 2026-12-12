@@ -69,7 +69,7 @@ console.log('✓ ORM^O01 RF recognised; Test Mode rule');
   const segs = text(t.writes[0]!).split('\r').filter(Boolean);
   assert.match(segs[0]!, /^MSH\|\^~\\&\|LIS\|\|LabXpert\|Mindray\|\d{14}\|\|ORR\^O02\|7335\|P\|2\.3\.1\|\|\|\|\|\|UNICODE$/);
   assert.equal(segs[1], 'MSA|AA|7335');
-  assert.equal(segs[2], 'PID|1||10000000000001^^^^||^PATIENT TEST|||Male');
+  assert.equal(segs[2], 'PID|1||10000000000001^^^^||^TEST PATIENT|||Male', 'first name first, as the legacy reply');
   assert.equal(segs[3], 'PV1|1|HM^001|||||||||||||||||');
   assert.equal(segs[4], 'ORC|AF|HE2611120001|||');
   assert.match(segs[5]!, /^OBR\|1\|HE2611120001\|\|\|\|20060506\|/);

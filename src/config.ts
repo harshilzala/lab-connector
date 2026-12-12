@@ -359,6 +359,9 @@ const AnalyzerSchema = z.object({
       password: z.string().default(''),
       database: z.string().default('bc6000_history'),
       queryTimeoutMs: z.number().int().positive().default(2000),
+      /** Daily MySQL job (event ev_cbc_retention, 02:30): a patient keeps only
+       *  their newest N CBC results (samples); older cbc_result rows go. 0 = off. */
+      retentionKeep: z.number().int().nonnegative().default(4),
       legacy: z
         .object({
           database: z.string().default('lab_integration_prod'),

@@ -61,6 +61,42 @@ const SCHEMA = [
    ) ENGINE=InnoDB DEFAULT CHARSET=utf8`,
 ];
 
+// Retention: no patient keeps more than N CBC results (one result = one
+// sample's cbc_result rows; a patient = patient_sample.uhid). Older samples'
+// cbc_result rows go; their patient_sample rows stay, because a re-run of an
+// old barcode is still answered from them. Samples without a uhid are never
+// touched. The oldest are picked once into a temp table, then deleted
+// RETENTION_BATCH rows at a time so the first run over the imported legacy
+// data (millions of rows) never holds a long lock. The same SQL is in
+// scripts/cbc-retention.sql for applying by hand — keep the two identical
+// (test/cbc-retention.test.ts compares them).
+export const RETENTION_PROC = 'cbc_retention_keep4';
+export const RETENTION_EVENT = 'ev_cbc_retention';
+export const RETENTION_BATCH = 10000;
+
+export const RETENTION_PROCEDURE_SQL = `CREATE PROCEDURE ${RETENTION_PROC}(IN keep_n INT)
+main: BEGIN
+  DECLARE deleted INT DEFAULT 1;
+  IF keep_n IS NULL OR keep_n < 1 THEN LEAVE main; END IF;
+  DROP TEMPORARY TABLE IF EXISTS tmp_cbc_old;
+  CREATE TEMPORARY TABLE tmp_cbc_old (sample_id VARCHAR(40) NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8
+    SELECT sample_id FROM (
+      SELECT r.sample_id,
+             ROW_NUMBER() OVER (PARTITION BY p.uhid ORDER BY MAX(r.run_at) DESC, r.sample_id DESC) AS rn
+        FROM cbc_result r JOIN patient_sample p ON p.sample_id = r.sample_id
+       WHERE p.uhid IS NOT NULL AND p.uhid <> ''
+       GROUP BY p.uhid, r.sample_id
+    ) ranked WHERE rn > keep_n;
+  WHILE deleted > 0 DO
+    DELETE FROM cbc_result WHERE sample_id IN (SELECT sample_id FROM tmp_cbc_old) LIMIT ${RETENTION_BATCH};
+    SET deleted = ROW_COUNT();
+  END WHILE;
+  DROP TEMPORARY TABLE IF EXISTS tmp_cbc_old;
+END`;
+
+export const retentionEventSql = (keep: number) =>
+  `CREATE EVENT IF NOT EXISTS ${RETENTION_EVENT} ON SCHEDULE EVERY 1 DAY STARTS (TIMESTAMP(CURRENT_DATE, '02:30:00') + INTERVAL 1 DAY) DO CALL ${RETENTION_PROC}(${Math.trunc(keep)})`;
+
 /** Legacy counts (WBC, PLT, the absolute "#" counts) were stored x1000. */
 const LEGACY_SCALED = "(test_ID IN ('WBC','PLT') OR test_ID LIKE '%#')";
 const LEGACY_NUMERIC = "results REGEXP '^-?[0-9]+(\\\\.[0-9]+)?$'";
@@ -182,6 +218,7 @@ export class PatientHistory {
     try {
       const pool = await this.openPool();
       for (const sql of SCHEMA) await pool.query(sql);
+      await this.ensureRetention(pool);
       this.log.info({ database: this.opts.database, attempts: this.failures + 1 }, 'patient history ready');
       this.failures = 0;
       return true;
@@ -195,6 +232,30 @@ export class PatientHistory {
         'patient history unavailable — the sample query answers without it; retrying',
       );
       return false;
+    }
+  }
+
+  /** The daily keep-N-results job. Best effort like everything here: no
+   *  routine/EVENT privilege or event_scheduler OFF is a warning, never a
+   *  reason for history not to start. retentionKeep 0 = off (drops the event). */
+  private async ensureRetention(pool: Pool): Promise<void> {
+    const keep = this.opts.retentionKeep ?? 4;
+    try {
+      if (keep <= 0) {
+        await pool.query(`DROP EVENT IF EXISTS ${RETENTION_EVENT}`);
+        return;
+      }
+      await pool.query(`DROP PROCEDURE IF EXISTS ${RETENTION_PROC}`);
+      await pool.query(RETENTION_PROCEDURE_SQL);
+      await pool.query(retentionEventSql(keep));
+      // IF NOT EXISTS keeps an old event as it is — carry a changed keep
+      // count into it without moving its schedule.
+      await pool.query(`ALTER EVENT ${RETENTION_EVENT} DO CALL ${RETENTION_PROC}(${Math.trunc(keep)})`);
+    } catch (err) {
+      this.log.warn(
+        { err: errText(err), keep },
+        'patient history: could not set up the daily CBC retention job (needs CREATE ROUTINE + EVENT privileges and event_scheduler=ON) — old results are not trimmed',
+      );
     }
   }
 
