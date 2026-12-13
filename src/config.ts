@@ -392,7 +392,13 @@ const AnalyzerSchema = z.object({
       intervalMs: z.number().int().min(5000).default(60000),
       /** Days before today to ask about as well — an order raised late
        *  yesterday for a tube run this morning. 0 = today only. */
-      lookbackDays: z.number().int().min(0).max(7).default(1),
+      lookbackDays: z.number().int().min(0).max(30).default(1),
+      /** HINAI's pending `date` is a LOWER bound: date=04-12 returns every
+       *  pending row ordered on 4 Dec or later (checked on EQ0022, 2026-12-14).
+       *  With `since` the poll asks ONCE per site with date = lookbackDays
+       *  ago, which covers the whole window, instead of once per day. Off:
+       *  one call per day from today back, as before. */
+      since: z.boolean().default(false),
       /** Push new tests to the analyzer. Off for a results-only link (HL7
        *  H360): the rows are still stored so results can be filed. */
       download: z.boolean().default(true),

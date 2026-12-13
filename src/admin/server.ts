@@ -8,6 +8,7 @@ import { renderDashboard } from './dashboard.js';
 import { renderConnectorTool } from './connector-tool.js';
 import { renderAutoCertify } from './auto-certify.js';
 import type { AutoCertifyService } from '../autocertify/service.js';
+import { HISTORY_DAYS, buildTrail, paginate, summarizeFrames, wireChannel } from '../session/wire-history.js';
 import { ProbeSession, type ProbeTransportConfig } from '../probe/session.js';
 import { FAMILY_LABELS, identify, knownProtocols, parsePayload } from '../probe/identify.js';
 import { listSerialPorts, scanTcp, sweepBaudRates } from '../probe/discover.js';
@@ -52,6 +53,45 @@ export interface AdminBackend {
    *  cheaper than statuses(), which reads every staged result file. Optional:
    *  a backend without it is asked through statuses() instead. */
   hasChannels?(): boolean;
+  /** The on-disk wire log of the last days, newest first. Optional: without
+   *  it the machine page and the IM page fall back to the in-memory ring. */
+  wireHistory?(id: string, days?: number): WireLogEntry[] | null;
+  /** True for a two-channel machine (IM). */
+  hasResultChannel?(id: string): boolean;
+  /** Every stored order touched since `sinceMs`, newest first. */
+  ordersSince?(id: string, sinceMs: number): OrderView[] | null;
+  /** The whole upload queue. */
+  spoolAll?(id: string): { pending: SpoolEnvelope<HmisResultUpload>[]; failed: SpoolEnvelope<HmisResultUpload>[] } | null;
+}
+
+/** ?limit=20 (the dashboard's short view) or ?page=&size=&q= (the machine page). */
+interface ListQuery {
+  limit: number | null;
+  page: number | null;
+  size: number;
+  q: string;
+}
+
+function listQuery(url: URL): ListQuery {
+  const num = (k: string): number | null => {
+    const v = url.searchParams.get(k);
+    if (v === null || v.trim() === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  };
+  return {
+    limit: num('limit'),
+    page: num('page'),
+    size: num('size') ?? 50,
+    q: (url.searchParams.get('q') ?? '').trim().toLowerCase(),
+  };
+}
+
+/** Start of the machine page's window: local midnight HISTORY_DAYS-1 days ago. */
+function historyCutoff(now = Date.now()): number {
+  const d = new Date(now - (HISTORY_DAYS - 1) * 24 * 60 * 60 * 1000);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
 }
 import type { StagedSummary } from '../results/store.js';
 import type { OrderView, ResendReport } from '../session/orchestrator.js';
@@ -187,16 +227,103 @@ export class AdminServer {
         return await this.postChangePassword(req, res, session.username, sid);
       }
 
+      // One machine, full page: the same card as the dashboard, with every
+      // wire frame, result and order of the last HISTORY_DAYS days, paged.
+      const machinePage = p.match(/^\/machine\/([a-z0-9-]+)$/);
+      if (method === 'GET' && machinePage) {
+        const id = machinePage[1]!;
+        if (!this.backend.wire(id)) return this.redirect(res, '/');
+        return this.html(
+          res,
+          renderDashboard({
+            username: session.username,
+            usingDefaultPassword: this.auth.usingDefaultPassword,
+            autoCertify: this.autoCertifyPage(),
+            machine: id,
+          }),
+        );
+      }
+
       const wireMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/wire$/);
       if (method === 'GET' && wireMatch) {
         const w = this.backend.wire(wireMatch[1]!);
-        return w ? this.json(res, { wire: w }) : this.json(res, { error: 'unknown analyzer' }, 404);
+        if (!w) return this.json(res, { error: 'unknown analyzer' }, 404);
+        const { limit } = listQuery(url);
+        return this.json(res, limit ? { wire: w.slice(-limit), total: w.length } : { wire: w });
+      }
+
+      // The wire log on disk, newest first, one page at a time. A two-channel
+      // machine (IM) can be narrowed to one link with ?channel=orders|results.
+      const wireHistory = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/wire\/history$/);
+      if (method === 'GET' && wireHistory) {
+        const id = wireHistory[1]!;
+        const all = this.wireOf(id);
+        if (!all) return this.json(res, { error: 'unknown analyzer' }, 404);
+        const q = listQuery(url);
+        const channel = url.searchParams.get('channel');
+        const twoChannel = this.backend.hasResultChannel?.(id) ?? false;
+        let list = all.map((e) => (twoChannel ? { ...e, channel: wireChannel(e) } : e));
+        if (twoChannel && (channel === 'orders' || channel === 'results')) list = list.filter((e) => e.channel === channel);
+        if (q.q) list = list.filter((e) => e.text.toLowerCase().includes(q.q));
+        return this.json(res, { ...paginate(list, q.page ?? 1, q.size), days: HISTORY_DAYS, twoChannel });
+      }
+
+      // A two-channel machine's links, one short summary list each: the IM
+      // page's "recent messages" under the order and result cards.
+      const messagesMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/messages$/);
+      if (method === 'GET' && messagesMatch) {
+        const all = this.wireOf(messagesMatch[1]!);
+        if (!all) return this.json(res, { error: 'unknown analyzer' }, 404);
+        const limit = Math.min(200, listQuery(url).limit ?? 20);
+        // Only the newest frames are summarized; a little headroom so an
+        // ack's order is usually inside the window that labels it.
+        const rows = summarizeFrames(all.slice(0, limit * 8)).map(({ text, ...r }) => ({ ...r, text: text.length > 4000 ? text.slice(0, 4000) + '…' : text }));
+        return this.json(res, {
+          orders: rows.filter((r) => r.channel === 'orders').slice(0, limit),
+          results: rows.filter((r) => r.channel === 'results').slice(0, limit),
+          days: HISTORY_DAYS,
+        });
+      }
+
+      // Everything the wire log, the order store and the result store hold
+      // for one tube: the IM page's "Track a tube".
+      const trailMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/trail\/([^/]+)$/);
+      if (method === 'GET' && trailMatch) {
+        const id = trailMatch[1]!;
+        const barcode = decodeURIComponent(trailMatch[2]!).trim();
+        if (!barcode) return this.json(res, { error: 'a barcode is required' }, 400);
+        const all = this.wireOf(id);
+        if (!all) return this.json(res, { error: 'unknown analyzer' }, 404);
+        const key = barcode.toUpperCase();
+        const order = (this.backend.ordersSince?.(id, 0) ?? this.backend.ordersView(id) ?? []).find(
+          (o) => o.barcode.toUpperCase() === key || o.sampleId.toUpperCase() === key,
+        );
+        const result = (this.backend.staged(id) ?? []).find((s) => s.barcode.toUpperCase() === key) ?? null;
+        return this.json(res, { ...buildTrail(all, barcode), order: order ?? null, result, days: HISTORY_DAYS });
       }
 
       const spoolMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/spool$/);
       if (method === 'GET' && spoolMatch) {
-        const s = this.backend.spool(spoolMatch[1]!);
-        return s ? this.json(res, s) : this.json(res, { error: 'unknown analyzer' }, 404);
+        const id = spoolMatch[1]!;
+        const q = listQuery(url);
+        if (!q.limit && !q.page) {
+          const s = this.backend.spool(id);
+          return s ? this.json(res, s) : this.json(res, { error: 'unknown analyzer' }, 404);
+        }
+        const s = this.backend.spoolAll?.(id) ?? this.backend.spool(id);
+        if (!s) return this.json(res, { error: 'unknown analyzer' }, 404);
+        // Failed first (they need a person), then pending; each kept apart so
+        // the page can still tell them apart.
+        let list = [...s.failed.map((e) => ({ ...e, failed: true })), ...s.pending.map((e) => ({ ...e, failed: false }))];
+        if (q.q) list = list.filter((e) => String(e.payload?.barcode ?? '').toLowerCase().includes(q.q));
+        const pg = q.page ? paginate(list, q.page, q.size) : paginate(list, 1, q.limit!);
+        return this.json(res, {
+          ...pg,
+          failed: pg.items.filter((e) => e.failed),
+          pending: pg.items.filter((e) => !e.failed),
+          failedTotal: s.failed.length,
+          pendingTotal: s.pending.length,
+        });
       }
 
       const clearWireMatch = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/wire$/);
@@ -227,8 +354,23 @@ export class AdminServer {
       // ---- order store, annotated for the console ----
       const ordersList = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/orders$/);
       if (method === 'GET' && ordersList) {
-        const o = this.backend.ordersView(ordersList[1]!);
-        return o ? this.json(res, { orders: o }) : this.json(res, { error: 'unknown analyzer' }, 404);
+        const id = ordersList[1]!;
+        const q = listQuery(url);
+        if (q.page) {
+          // Machine page: every order of the window, searchable, paged.
+          let list = this.backend.ordersSince?.(id, historyCutoff()) ?? this.backend.ordersView(id);
+          if (!list) return this.json(res, { error: 'unknown analyzer' }, 404);
+          if (q.q) list = list.filter((o) => o.barcode.toLowerCase().includes(q.q) || o.sampleId.toLowerCase().includes(q.q));
+          const pg = paginate(list, q.page, q.size);
+          return this.json(res, { ...pg, orders: pg.items, days: HISTORY_DAYS });
+        }
+        const o = this.backend.ordersView(id);
+        if (!o) return this.json(res, { error: 'unknown analyzer' }, 404);
+        if (q.limit) {
+          const total = (this.backend.ordersSince?.(id, 0) ?? o).length;
+          return this.json(res, { orders: o.slice(0, q.limit), total });
+        }
+        return this.json(res, { orders: o });
       }
 
       // "Re-send": hand a barcode's order to the analyzer again, whole. The
@@ -255,9 +397,21 @@ export class AdminServer {
       const stagedList = p.match(/^\/api\/analyzers\/([a-z0-9-]+)\/staged$/);
       if (method === 'GET' && stagedList) {
         const s = this.backend.staged(stagedList[1]!);
-        return s
-          ? this.json(res, { samples: s, force: this.backend.forceEnabled() })
-          : this.json(res, { error: 'not a staged analyzer' }, 404);
+        if (!s) return this.json(res, { error: 'not a staged analyzer' }, 404);
+        const q = listQuery(url);
+        const force = this.backend.forceEnabled();
+        if (!q.limit && !q.page) return this.json(res, { samples: s, force });
+        // Newest first. The machine page keeps the window, plus anything still
+        // waiting however old it is: a sample that has not reached HMIS must
+        // not drop out of sight.
+        let list = [...s].sort((a, b) => (a.firstReceivedAt < b.firstReceivedAt ? 1 : a.firstReceivedAt > b.firstReceivedAt ? -1 : 0));
+        if (q.page) {
+          const cutoff = historyCutoff();
+          list = list.filter((x) => !x.complete || Date.parse(x.firstReceivedAt) >= cutoff);
+        }
+        if (q.q) list = list.filter((x) => x.barcode.toLowerCase().includes(q.q));
+        const pg = q.page ? paginate(list, q.page, q.size) : paginate(list, 1, q.limit!);
+        return this.json(res, { ...pg, samples: pg.items, force, days: HISTORY_DAYS });
       }
 
       // "Force": push a sample straight to the HMIS results endpoint, pending
@@ -540,6 +694,14 @@ export class AdminServer {
    * off still needs the page for its channels. With neither, the rail hides
    * the link and the URL redirects (see handle()).
    */
+  /** The wire log of the last HISTORY_DAYS days, newest first; the in-memory
+   *  ring when the backend cannot read the disk log. Null for an unknown id. */
+  private wireOf(id: string): WireLogEntry[] | null {
+    if (this.backend.wireHistory) return this.backend.wireHistory(id, HISTORY_DAYS);
+    const w = this.backend.wire(id);
+    return w ? [...w].reverse() : null;
+  }
+
   private autoCertifyPage(): boolean {
     if (this.backend.autoCertify().enabled) return true;
     return this.backend.hasChannels ? this.backend.hasChannels() : this.backend.statuses().some((a) => a.channels !== null);

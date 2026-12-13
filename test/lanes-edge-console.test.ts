@@ -375,7 +375,7 @@ try {
     const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
     const nodes: Record<string, ReturnType<typeof element>> = {};
     const sandbox = {
-      document: { getElementById: (id: string) => (nodes[id] ??= element(id)), querySelectorAll: () => [] },
+      document: { getElementById: (id: string) => (nodes[id] ??= element(id)), querySelectorAll: () => [], addEventListener() {} },
       location: { href: '' },
       fetch: (url: string, opts: RequestInit = {}) => fetch(base + url, { ...opts, headers: { ...(opts.headers as object), cookie } }),
       setInterval: () => 0,

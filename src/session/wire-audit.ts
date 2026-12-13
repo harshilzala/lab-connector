@@ -31,6 +31,11 @@ export class WireAudit {
     this.file = new DailyLogFile(base, logger, maxBytes);
   }
 
+  /** The configured base name (logs\wire-im.log); the day files sit beside it. */
+  basePath(): string {
+    return this.base;
+  }
+
   /** The file the next frame lands in — e.g. logs\wire-cancer-abl9-2026-09-07.log */
   currentPath(): string {
     return this.file.currentPath();

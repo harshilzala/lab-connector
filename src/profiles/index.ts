@@ -954,7 +954,12 @@ const IM_MIDDLEWARE: AnalyzerProfile = {
     // And IM dials this PC to hand the results back.
     resultTransport: { type: 'tcp', mode: 'server', host: '0.0.0.0', port: 10012 },
     // Every order HMIS raises for this equipment code is sent as it appears.
-    orderPoll: { enabled: true, download: true, intervalMs: 60000, lookbackDays: 1 },
+    // The window is Mirth's (ordered_date from sysdate-10 to today): a tube
+    // ordered days ago and still pending (result_status 1108) must still reach
+    // IM. LB2612070352 and LB2612100360 were pending on 2026-12-14 and never
+    // sent by a today+yesterday poll. One call per site covers it: HINAI's
+    // date is a lower bound (orderPoll.since).
+    orderPoll: { enabled: true, download: true, intervalMs: 60000, lookbackDays: 10, since: true },
     // IM matches the tube by barcode; the demographics ride along so its
     // worklist shows a name rather than a number.
     sendDemographics: true,

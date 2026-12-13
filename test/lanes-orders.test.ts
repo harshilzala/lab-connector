@@ -433,8 +433,9 @@ try {
   connector = new Connector(loadConfig(cfgFile), quiet);
   await connector.start();
   const status = () => connector!.statuses().find((s) => s.id === 'im')!;
-  // HINAI bulk calls per tick: 1 code x 2 sites x 2 days.
-  const PER_TICK = 4;
+  // HINAI bulk calls per tick: 1 code x 2 sites x 1 call. The IM profile polls
+  // with orderPoll.since: one call per site covers its 10-day window.
+  const PER_TICK = 2;
 
   // ---- one order per tube, the union ---------------------------------------
   await until('three tubes to reach IM', () => orders.length >= 3);

@@ -11,7 +11,14 @@ export interface DashboardOptions {
   usingDefaultPassword: boolean;
   /** autoCertify.enabled — hides every link to the Auto Certify page. */
   autoCertify: boolean;
+  /** Set for the full machine page (/machine/<id>): only this analyzer's card,
+   *  and its wire log, results and orders of the last 7 days, paged. Unset is
+   *  the dashboard, whose tabs show the latest 20 items. */
+  machine?: string;
 }
+
+/** Items the dashboard's tabs show before "Open full view". */
+export const DASHBOARD_TAB_ITEMS = 20;
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -126,6 +133,23 @@ main { flex:1; width:100%; padding:26px 28px 40px; }
 
 .panel { border:1px solid var(--line); border-radius:10px; background:#fbfbfc; max-height:320px; overflow:auto; }
 .panel .empty { padding:26px 16px; text-align:center; color:var(--mut); font-size:13px; }
+
+/* ---- "latest 20" footer and the full machine page ---- */
+a.btn-max { text-decoration:none; display:inline-flex; align-items:center; }
+.more { padding:10px 12px; font-size:12.5px; color:var(--mut); text-align:center; border-top:1px solid var(--line); background:#fff; }
+.more a { color:var(--teal-700); font-weight:800; text-decoration:none; }
+.more a:hover { text-decoration:underline; }
+.pager { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 12px; }
+.pager input[type=search] { flex:1 1 240px; min-width:180px; padding:8px 11px; border:1px solid var(--line); border-radius:8px; font:600 13px/1.2 var(--font); color:var(--ink); background:#fff; }
+.pager select { padding:7px 8px; border:1px solid var(--line); border-radius:8px; font:600 12.5px var(--font); background:#fff; color:var(--ink); }
+.pager .note { font-size:12.5px; color:var(--mut); font-variant-numeric:tabular-nums; }
+.pager .seg { display:flex; gap:4px; background:#f2f0f1; padding:3px; border-radius:8px; }
+.pager .seg button { border:0; background:transparent; color:var(--mut); cursor:pointer; font:700 12px/1 var(--font); padding:6px 10px; border-radius:6px; }
+.pager .seg button.active { background:#fff; color:var(--teal-700); box-shadow:0 1px 2px rgba(54,50,50,.12); }
+.panel.tall { max-height:calc(100vh - 300px); min-height:420px; }
+.chan { font-weight:800; font-size:10px; letter-spacing:.4px; padding:1px 6px; border-radius:5px; background:#f2f0f1; color:var(--mut); text-transform:uppercase; }
+.back { font-size:13px; font-weight:800; color:var(--teal-700); text-decoration:none; }
+.back:hover { text-decoration:underline; }
 
 .panel-tools { display:flex; align-items:center; gap:8px; margin:0 0 8px; }
 .panel-tools .note { flex:1; min-width:0; font-size:12px; color:var(--mut); }
@@ -243,12 +267,51 @@ ${renderSidebar('dashboard', { autoCertify: o.autoCertify })}
 <main>
   ${defaultPwBanner}
   <div id="alert"></div>
-  <section class="stats" id="stats"></section>
+  ${
+    o.machine
+      ? `<div class="section-head">
+    <a class="back" href="/">&larr; All machines</a>
+    <h2>${esc(o.machine)}</h2>
+    <span class="mut">wire log, results and orders of the last 7 days</span>
+    <span class="mut" id="refreshed"></span>
+  </div>
+  <section class="grid has-max" id="cards"></section>
+  <section class="card" style="margin-top:18px">
+    <div class="card-body">
+      <div class="tabs">
+        <button type="button" data-a="${esc(o.machine)}" data-t="wire">Wire log</button>
+        <button type="button" data-a="${esc(o.machine)}" data-t="spool" id="spoolTab">Results</button>
+        <button type="button" data-a="${esc(o.machine)}" data-t="orders">Orders</button>
+      </div>
+      <div class="pager">
+        <input type="search" id="pgSearch" placeholder="Search barcode or message text" autocomplete="off" />
+        <span class="seg" id="pgChannel" style="display:none">
+          <button type="button" data-ch="all" class="active">Both links</button>
+          <button type="button" data-ch="orders">Orders out</button>
+          <button type="button" data-ch="results">Results in</button>
+        </span>
+        <span class="note" id="pgTotal"></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="pgPrev">&larr; Newer</button>
+        <span class="note" id="pgInfo"></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="pgNext">Older &rarr;</button>
+        <select id="pgSize" title="Items per page">
+          <option value="25">25 / page</option>
+          <option value="50" selected>50 / page</option>
+          <option value="100">100 / page</option>
+          <option value="200">200 / page</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" type="button" id="pgRefresh">Refresh</button>
+      </div>
+      <div class="panel tall" id="panel-${esc(o.machine)}"><div class="empty">Loading&hellip;</div></div>
+    </div>
+  </section>`
+      : `<section class="stats" id="stats"></section>
   <div class="section-head">
     <h2>Analyzers</h2>
     <span class="mut" id="refreshed"></span>
   </div>
-  <section class="grid" id="cards"></section>
+  <section class="grid" id="cards"></section>`
+  }
 </main>
 
 <footer class="pagefoot">Zydus Hospitals &middot; HMIS Lab Connector &middot; local console</footer>
@@ -363,6 +426,86 @@ function restoreInner(el, snap) {
 }
 
 const AUTO_CERTIFY = ${o.autoCertify ? 'true' : 'false'};
+
+// ---- latest 20 on the dashboard, everything on the machine page --------------
+// MACHINE is set on /machine/<id>: one analyzer, and its wire log, results and
+// orders of the last 7 days a page at a time, with a search box. On the
+// dashboard (MACHINE null) each tab shows the latest TAB_ITEMS and links here.
+const MACHINE = ${o.machine ? `'${esc(o.machine)}'` : 'null'};
+const TAB_ITEMS = ${DASHBOARD_TAB_ITEMS};
+state.page = 1;
+state.size = 50;
+state.q = '';
+state.channel = 'all';
+if (MACHINE) {
+  const sp = new URLSearchParams(location.search);
+  state.open = MACHINE;
+  state.max = MACHINE;
+  const t = sp.get('tab');
+  state.tab = t === 'spool' || t === 'orders' ? t : 'wire';
+  const ch = sp.get('channel');
+  if (ch === 'orders' || ch === 'results') state.channel = ch;
+  state.q = sp.get('q') || '';
+}
+/** The query string of a list call: ?limit= on the dashboard, a page on the machine page. */
+function listQs(extra) {
+  if (!MACHINE) return '?limit=' + TAB_ITEMS;
+  return '?page=' + state.page + '&size=' + state.size + (state.q ? '&q=' + encodeURIComponent(state.q) : '') + (extra || '');
+}
+/** Dashboard footer under a tab: how much is shown, and the way to the rest. */
+function moreLink(id, shown, total, tab, noun) {
+  if (MACHINE) return '';
+  const t = total == null ? shown : total;
+  return '<div class="more">' + (t > shown ? 'Showing the latest ' + shown + ' of ' + t + ' ' + noun : shown + ' ' + noun) +
+    ' &middot; <a href="/machine/' + encodeURIComponent(id) + '?tab=' + tab + '">Open full view &mdash; last 7 days &#8599;</a></div>';
+}
+/** Machine page: the counters and buttons of the pager for the list just loaded. */
+function updatePager(r, noun) {
+  if (!MACHINE || !r) return;
+  state.page = r.page || 1;
+  state.pages = r.pages || 1;
+  document.getElementById('pgTotal').textContent = (r.total || 0) + ' ' + noun + (r.days ? ' \\u00b7 last ' + r.days + ' days' : '');
+  document.getElementById('pgInfo').textContent = 'Page ' + state.page + ' of ' + state.pages;
+  document.getElementById('pgPrev').disabled = state.page <= 1;
+  document.getElementById('pgNext').disabled = state.page >= state.pages;
+  document.getElementById('pgChannel').style.display = state.tab === 'wire' && r.twoChannel ? '' : 'none';
+}
+function syncUrl() {
+  if (!MACHINE) return;
+  const sp = new URLSearchParams();
+  sp.set('tab', state.tab);
+  if (state.tab === 'wire' && state.channel !== 'all') sp.set('channel', state.channel);
+  if (state.q) sp.set('q', state.q);
+  history.replaceState(null, '', location.pathname + '?' + sp.toString());
+}
+if (MACHINE) {
+  const search = document.getElementById('pgSearch');
+  search.value = state.q;
+  let typing = null;
+  search.addEventListener('input', function () {
+    clearTimeout(typing);
+    typing = setTimeout(function () {
+      state.q = search.value.trim();
+      state.page = 1;
+      syncUrl();
+      renderPanel(MACHINE);
+    }, 350);
+  });
+  document.getElementById('pgPrev').onclick = function () { if (state.page > 1) { state.page--; renderPanel(MACHINE); } };
+  document.getElementById('pgNext').onclick = function () { if (state.page < (state.pages || 1)) { state.page++; renderPanel(MACHINE); } };
+  document.getElementById('pgSize').onchange = function (e) { state.size = Number(e.target.value) || 50; state.page = 1; renderPanel(MACHINE); };
+  document.getElementById('pgRefresh').onclick = function () { renderPanel(MACHINE); };
+  document.querySelectorAll('#pgChannel button').forEach(function (b) {
+    b.classList.toggle('active', b.dataset.ch === state.channel);
+    b.onclick = function () {
+      state.channel = b.dataset.ch;
+      state.page = 1;
+      document.querySelectorAll('#pgChannel button').forEach(function (x) { x.classList.toggle('active', x === b); });
+      syncUrl();
+      renderPanel(MACHINE);
+    };
+  });
+}
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function time(iso) { return iso ? new Date(iso).toLocaleTimeString() : '\u2014'; }
 // A time that may not be today: the date is added when it differs, so
@@ -374,6 +517,9 @@ function when(iso) {
     ? d.toLocaleTimeString()
     : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString();
 }
+
+// The order list's own "when" variable shadows when(); this is the same thing.
+function seenAt(iso) { return when(iso); }
 
 // Any 401 means the session lapsed while the page sat open — bounce to sign-in.
 async function j(url, opts) {
@@ -546,6 +692,7 @@ function filterBlock(f, scope, id) {
 }
 
 function renderStats(analyzers) {
+  if (MACHINE) return; // the machine page has no tiles
   const online  = analyzers.filter(a => a.connected || a.link === 'listening').length;
   const pending = analyzers.reduce((n, a) => n + a.spool.pending, 0);
   const failed  = analyzers.reduce((n, a) => n + a.spool.failed, 0);
@@ -569,6 +716,16 @@ function renderStats(analyzers) {
 }
 
 function renderCards(analyzers) {
+  if (MACHINE) {
+    analyzers = analyzers.filter(a => a.id === MACHINE);
+    const one = analyzers[0];
+    const st = document.getElementById('spoolTab');
+    if (st && one) st.textContent = one.filing === 'staged' ? 'Results' : 'Upload queue';
+    if (!one) {
+      document.getElementById('cards').innerHTML = '<div class="card"><div class="card-body"><div class="empty">' + esc(MACHINE) + ' is not running. <a href="/">Back to all machines</a></div></div></div>';
+      return;
+    }
+  }
   state.analyzers = analyzers;
   // An analyzer dropped from the config must not leave the grid stuck on a
   // card that no longer renders.
@@ -593,7 +750,8 @@ function renderCards(analyzers) {
   // fetch returns. On the 5s poll that collapsed the panel and flashed the
   // operator's reading position away several times a minute. Carry the current
   // contents across so the panel is never empty in between.
-  const openPanel = state.open ? document.getElementById('panel-' + state.open) : null;
+  // (The machine page keeps its panel outside the grid, so nothing to carry.)
+  const openPanel = state.open && !MACHINE ? document.getElementById('panel-' + state.open) : null;
   const carried = openPanel ? openPanel.innerHTML : null;
   const carriedInner = snapInner(openPanel);
 
@@ -607,10 +765,8 @@ function renderCards(analyzers) {
           </div>
           <div class="card-actions">
             \${statusPill(a)}
-            <button class="btn-max" type="button" data-max="\${esc(a.id)}"
-                    title="\${state.max === a.id ? 'Back to all machines (Esc)' : 'Show only this machine'}">
-              \${state.max === a.id ? '&#8600; Normal view' : '&#8599; Maximize'}
-            </button>
+            \${MACHINE ? '' : '<a class="btn-max" href="/machine/' + encodeURIComponent(a.id) + '?tab=' + state.tab + '" title="Open this machine on its own page: wire log, results and orders of the last 7 days, page by page">&#8599; Open</a>'}
+            \${MACHINE ? '' : '<button class="btn-max" type="button" data-max="' + esc(a.id) + '" title="' + (state.max === a.id ? 'Back to all machines (Esc)' : 'Show only this machine') + '">' + (state.max === a.id ? '&#8600; Normal view' : '&#8599; Maximize') + '</button>'}
           </div>
         </div>
         <div class="meta">
@@ -625,7 +781,7 @@ function renderCards(analyzers) {
         <div class="kv"><span class="k">Orders</span><span class="v">\${ordersLine(a.orders)}</span></div>
         <div class="kv"><span class="k">HMIS</span><span class="v">\${hmisLine(a)}</span></div>
         \${filterBlock(a.filter, a.interface, a.id)}
-        <div class="tabs">
+        \${MACHINE ? '' : \`<div class="tabs">
           <button type="button" data-a="\${esc(a.id)}" data-t="wire"
                   class="\${state.open === a.id && state.tab === 'wire' ? 'active' : ''}">Wire log</button>
           <button type="button" data-a="\${esc(a.id)}" data-t="spool"
@@ -636,7 +792,7 @@ function renderCards(analyzers) {
         <div id="tools-\${esc(a.id)}"></div>
         <div class="panel" id="panel-\${esc(a.id)}">
           <div class="empty">Pick a view above.</div>
-        </div>
+        </div>\`}
       </div>
     </article>\`).join('');
 
@@ -658,13 +814,16 @@ function renderCards(analyzers) {
   document.querySelectorAll('button[data-a]').forEach(b => {
     b.onclick = () => {
       state.open = b.dataset.a;
+      if (MACHINE && state.tab !== b.dataset.t) { state.page = 1; }
       state.tab = b.dataset.t;
+      syncUrl();
       // Repaint the tab strip locally rather than re-fetching the whole page.
       document.querySelectorAll('button[data-a]').forEach(x => x.classList.toggle(
         'active', x.dataset.a === state.open && x.dataset.t === state.tab));
       renderPanel(state.open);
     };
   });
+  if (MACHINE) document.querySelectorAll('button[data-a]').forEach(x => x.classList.toggle('active', x.dataset.t === state.tab));
 }
 
 /** Switch between the grid and a single maximized machine. */
@@ -688,11 +847,20 @@ async function renderPanel(id) {
   const tools = document.getElementById('tools-' + id);
 
   if (state.tab === 'wire') {
-    const { wire } = await j('/api/analyzers/' + encodeURIComponent(id) + '/wire');
-    const rows = (wire || []).slice(-30).reverse();
+    let rows, total = null, pageInfo = null;
+    if (MACHINE) {
+      // The disk log, newest first, one page at a time.
+      pageInfo = await j('/api/analyzers/' + encodeURIComponent(id) + '/wire/history' + listQs(state.channel !== 'all' ? '&channel=' + state.channel : ''));
+      rows = pageInfo.items || [];
+      updatePager(pageInfo, 'frames');
+    } else {
+      const r = await j('/api/analyzers/' + encodeURIComponent(id) + '/wire' + listQs());
+      rows = (r.wire || []).slice(-TAB_ITEMS).reverse();
+      total = r.total;
+    }
     // Refresh pulls the log on demand — the 5s poll can lag a live exchange —
     // and Clear empties it so the next exchange can be read on its own.
-    if (tools) {
+    if (tools && !MACHINE) {
       tools.innerHTML =
         '<div class="panel-tools"><span class="note">' +
         (rows.length ? 'latest ' + rows.length + ' frame(s)' : 'no frames') + '</span>' +
@@ -708,10 +876,11 @@ async function renderPanel(id) {
     el.innerHTML = rows.length
       ? '<ul class="wire">' + rows.map(w =>
           '<li data-key="' + esc(w.at + '|' + w.direction) + '"><div class="head"><span class="dir ' + esc(w.direction) + '">' + esc(w.direction) + '</span>' +
+          (w.channel ? '<span class="chan">' + (w.channel === 'orders' ? 'order link' : 'result link') + '</span>' : '') +
           '<span>' + when(w.at) + '</span></div><pre>' + esc(w.text) + '</pre>' +
           (w.trace ? '<div class="trace">' + esc(w.trace).replace(/(←N[0-9]+)/g, '<span class="nak">$1</span>') + '</div>' : '') +
-          '</li>').join('') + '</ul>'
-      : '<div class="empty">No traffic on the wire yet.</div>';
+          '</li>').join('') + '</ul>' + moreLink(id, rows.length, total, 'wire', 'frames')
+      : '<div class="empty">' + (MACHINE && (state.q || state.channel !== 'all') ? 'Nothing matches.' : 'No traffic on the wire yet.') + '</div>';
     restoreInner(el, wireSnap);
     keepScroll(el, id);
     return;
@@ -721,7 +890,8 @@ async function renderPanel(id) {
   if (state.tab === 'orders') return renderOrders(id, el);
   const an = (state.analyzers || []).find(a => a.id === id);
   if (an && an.filing === 'staged') return renderStaged(id, el);
-  const s = await j('/api/analyzers/' + encodeURIComponent(id) + '/spool');
+  const s = await j('/api/analyzers/' + encodeURIComponent(id) + '/spool' + listQs());
+  updatePager(s, 'queued uploads');
   // Ids and barcodes ride in attributes, so they go through esc() here too.
   const removeBtn = (env) =>
     '<button class="btn btn-ghost btn-sm btn-danger" type="button" data-q-remove="' + esc(env.id) +
@@ -753,7 +923,7 @@ async function renderPanel(id) {
   }).join('');
 
   el.innerHTML = (failed || pending)
-    ? '<ul class="q">' + failed + pending + '</ul>'
+    ? '<ul class="q">' + failed + pending + '</ul>' + moreLink(id, (s.failed || []).length + (s.pending || []).length, s.total, 'spool', 'queued uploads')
     : '<div class="empty">Upload queue is empty &mdash; everything has reached the HMIS.</div>';
 
   el.querySelectorAll('[data-q-retry]').forEach(b => { b.onclick = () => retry(id, b.dataset.qRetry); });
@@ -769,8 +939,10 @@ async function renderPanel(id) {
 // line, a parameter registered under a name no instrument code maps to). The
 // no-sync rows are the ones the lab must expect to complete by hand.
 async function renderOrders(id, el) {
-  const { orders } = await j('/api/analyzers/' + encodeURIComponent(id) + '/orders');
-  const rows = (orders || []).map(o => {
+  const res = await j('/api/analyzers/' + encodeURIComponent(id) + '/orders' + listQs());
+  const orders = res.orders || [];
+  updatePager(res, 'orders');
+  const rows = orders.map(o => {
     const pill = o.noSyncCount === 0
       ? '<span class="pill ok">' + o.syncCount + ' sync</span>'
       : '<span class="pill mut">' + o.syncCount + ' sync</span> <span class="pill warn">' + o.noSyncCount + ' no sync</span>';
@@ -781,7 +953,7 @@ async function renderOrders(id, el) {
         '<td class="p-state">' + (r.sync ? 'sync' : 'no sync') + (r.downloaded ? ' · sent to analyzer' : '') + '</td>' +
         '<td class="p-id">' + (r.parameterId != null ? 'param ' + esc(String(r.parameterId)) : '') + '</td></tr>'
       ).join('') + '</tbody></table></details>';
-    const when = 'seen ' + time(o.firstSeenAt) + ' · updated ' + time(o.updatedAt) + ' · ' + esc(o.source);
+    const when = 'seen ' + seenAt(o.firstSeenAt) + ' · updated ' + seenAt(o.updatedAt) + ' · ' + esc(o.source);
     // "Re-send": the poller never offers an order twice, so a worklist the
     // instrument lost stays "sent" here forever. This pushes the whole order
     // again, with the rows read from HMIS afresh.
@@ -791,8 +963,8 @@ async function renderOrders(id, el) {
       '<div class="err">' + esc(when) + '</div>' + list + '</div>' + pill + resendBtn + '</li>';
   }).join('');
   el.innerHTML = rows
-    ? '<ul class="q">' + rows + '</ul>'
-    : '<div class="empty">No orders in the store &mdash; nothing pending in the HMIS for this machine (or polling is off).</div>';
+    ? '<ul class="q">' + rows + '</ul>' + moreLink(id, orders.length, res.total, 'orders', 'orders')
+    : '<div class="empty">' + (MACHINE && state.q ? 'No order matches.' : 'No orders in the store &mdash; nothing pending in the HMIS for this machine (or polling is off).') + '</div>';
   el.querySelectorAll('[data-o-resend]').forEach(b => { b.onclick = () => resendOrder(id, b.dataset.oResend, b); });
   applyDetails(el, id);
   keepScroll(el, id);
@@ -822,8 +994,11 @@ async function resendOrder(id, barcode, btn) {
 // Staged analyzers (filing.mode "staged"): one row per sample, showing how
 // much of it has reached HMIS and what is still waiting for an order row.
 async function renderStaged(id, el) {
-  const { samples, force } = await j('/api/analyzers/' + encodeURIComponent(id) + '/staged');
-  const rows = (samples || []).map(s => {
+  const res = await j('/api/analyzers/' + encodeURIComponent(id) + '/staged' + listQs());
+  const samples = res.samples || [];
+  const force = res.force;
+  updatePager(res, 'samples');
+  const rows = samples.map(s => {
     const pill = s.complete
       ? '<span class="pill ok">filed</span>' + (s.withheld ? '<span class="pill mut">' + s.withheld + ' withheld</span>' : '')
       : s.held && s.held.mismatch ? '<span class="pill bad">held: patient differs</span>'
@@ -876,8 +1051,8 @@ async function renderStaged(id, el) {
       '<button class="btn btn-ghost btn-sm btn-danger" type="button" data-s-remove="' + esc(s.barcode) + '">Remove</button></li>';
   }).join('');
   el.innerHTML = rows
-    ? '<ul class="q">' + rows + '</ul>'
-    : '<div class="empty">No staged results &mdash; everything received has reached the HMIS.</div>';
+    ? '<ul class="q">' + rows + '</ul>' + moreLink(id, samples.length, res.total, 'spool', 'samples')
+    : '<div class="empty">' + (MACHINE && state.q ? 'No sample matches.' : 'No staged results &mdash; everything received has reached the HMIS.') + '</div>';
   el.querySelectorAll('[data-s-force]').forEach(b => { b.onclick = () => stagedForce(id, b.dataset.sForce); });
   el.querySelectorAll('[data-s-file]').forEach(b => { b.onclick = () => stagedFile(id, b.dataset.sFile); });
   el.querySelectorAll('[data-s-rekey]').forEach(b => { b.onclick = () => stagedRekey(id, b.dataset.sRekey); });
@@ -961,7 +1136,9 @@ async function refresh() {
     renderStats(analyzers);
     renderCards(analyzers);
     window.scrollTo(0, pageY);
-    if (state.open) await renderPanel(state.open);
+    // The machine page refreshes its list only on the first (newest) page: an
+    // older page must hold still while it is being read.
+    if (state.open && (!MACHINE || state.page === 1)) await renderPanel(state.open);
     // Restore again after the panel's fetch — unless the operator scrolled
     // in the meantime, in which case their new position wins.
     if (userScrollAt === touched && (window.scrollY || 0) !== pageY) window.scrollTo(0, pageY);

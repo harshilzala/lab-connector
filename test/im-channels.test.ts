@@ -83,6 +83,8 @@ const pendingRows = [
 ];
 const posted: Array<Record<string, unknown>> = [];
 const acked: Array<Record<string, unknown>> = [];
+/** The date of every bulk pending call (no sampleId) the connector made. */
+const pollDates: string[] = [];
 const hmis = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -91,6 +93,7 @@ const hmis = http.createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.method === 'GET' && url.pathname === '/portal/mirth/pending') {
       const sample = (url.searchParams.get('sampleId') ?? '').toUpperCase();
+      if (!sample) pollDates.push(url.searchParams.get('date') ?? '');
       const eq = url.searchParams.get('eqCode');
       const rows = pendingRows.filter((r) => (!sample || r.SampleID === sample) && (!eq || r.equipmentCode === eq));
       return res.end(JSON.stringify({ status: 'success', data: rows }));
@@ -327,7 +330,7 @@ try {
         (els[id] ??= { innerHTML: '', textContent: '', style: { display: id === 'imArea' ? 'none' : '' }, dataset: {}, classList: { toggle() {} } });
       const payload = { status: { ...data.status, enabled }, history: [], channels };
       const ctx: any = {
-        document: { getElementById: el, querySelectorAll: () => [] },
+        document: { getElementById: el, querySelectorAll: () => [], addEventListener() {} },
         location: { href: '' },
         fetch: async () => ({ status: 200, ok: true, json: async () => payload }),
         setInterval: () => 0,
@@ -347,6 +350,80 @@ try {
     const onNoIm = await show(true, []);
     assert.deepEqual([onNoIm.im, onNoIm.certify], [false, true], 'job on, no IM: no empty IM cards');
     console.log('✓ page: IM cards only where IM is configured; certify section hidden when the job is off and IM is there');
+  }
+
+  // ---- 4a) the order window is Mirth's: one call, from 10 days ago ----------
+  {
+    const p = (n: number) => String(n).padStart(2, '0');
+    const d = new Date();
+    d.setDate(d.getDate() - 10);
+    const tenDaysAgo = `${p(d.getDate())}-${p(d.getMonth() + 1)}-${d.getFullYear()}`;
+    assert.ok(pollDates.length > 0, 'IM polled HMIS');
+    assert.deepEqual([...new Set(pollDates)], [tenDaysAgo], 'every bulk poll asks once, from 10 days ago (HINAI date is a lower bound)');
+    assert.equal(cfg.analyzers[0]!.orderPoll.lookbackDays, 10);
+    assert.equal(cfg.analyzers[0]!.orderPoll.since, true);
+    console.log('✓ order window: one pending call per poll, ordered on or after 10 days ago, like the Mirth channel');
+  }
+
+  // ---- 4b) the console's history views: per-link lists, trail, pages --------
+  {
+    const get = async (path: string) => {
+      const r = await fetch(`${base}${path}`, { headers: { cookie }, redirect: 'manual' });
+      return { status: r.status, location: r.headers.get('location'), body: r.headers.get('content-type')?.includes('json') ? ((await r.json()) as any) : await r.text() };
+    };
+
+    // IM page lists: the newest messages of each link, every ack named by tube.
+    const msgs = (await get('/api/analyzers/im/messages?limit=20')).body;
+    assert.ok(msgs.orders.length > 0 && msgs.orders.every((m: any) => m.channel === 'orders'));
+    assert.ok(msgs.results.length > 0 && msgs.results.every((m: any) => m.channel === 'results'));
+    assert.ok(msgs.orders.some((m: any) => m.type === 'ORM^O01' && m.barcode === 'LB2609270123'), 'the order to IM is listed');
+    assert.ok(msgs.orders.some((m: any) => m.ack === 'AA' && m.barcode), 'IM\'s ack is listed under its tube');
+    assert.ok(msgs.results.some((m: any) => m.type === 'ORU^R01' && m.barcode === 'LB2609270124'), 'the result from IM is listed');
+
+    // Track a tube: order, IM's answer, result, our ack; what was filed.
+    const trail = (await get('/api/analyzers/im/trail/LB2609270123')).body;
+    assert.deepEqual(trail.events.map((x: any) => x.kind), ['order', 'order-ack', 'result', 'result-ack']);
+    assert.equal(trail.lastAck, 'AA');
+    assert.deepEqual(trail.missing, [], 'TSH3 and B12 both came back');
+    assert.equal(trail.verdict, 'All ordered tests have a result.');
+    assert.equal(trail.order?.barcode, 'LB2609270123', 'the HMIS order rows come with it');
+    assert.equal(trail.result?.filed, 2, 'and what reached HMIS');
+    const quiet3 = (await get('/api/analyzers/im/trail/HE2609270249')).body;
+    assert.match(quiet3.verdict, /no analyzer has reported this tube/);
+
+    // Machine page: the wire log on disk, newest first, paged, one link at a time.
+    const all = (await get('/api/analyzers/im/wire/history?page=1&size=5')).body;
+    assert.equal(all.twoChannel, true);
+    assert.equal(all.items.length, 5);
+    assert.ok(all.total > 5 && all.pages === Math.ceil(all.total / 5));
+    assert.ok(all.items[0].at >= all.items[4].at, 'newest first');
+    const onlyResults = (await get('/api/analyzers/im/wire/history?page=1&size=200&channel=results')).body;
+    assert.ok(onlyResults.items.length > 0 && onlyResults.items.every((x: any) => x.channel === 'results'));
+    const found = (await get('/api/analyzers/im/wire/history?page=1&size=200&q=lb2609270124')).body;
+    assert.ok(found.items.length > 0 && found.items.every((x: any) => x.text.includes('LB2609270124')), 'search is case-insensitive');
+
+    // Dashboard tabs ask for the latest 20; the machine page for a page.
+    const short = (await get('/api/analyzers/im/orders?limit=2')).body;
+    assert.equal(short.orders.length, 2);
+    assert.equal(short.total, 3);
+    const paged = (await get('/api/analyzers/im/orders?page=2&size=2')).body;
+    assert.deepEqual([paged.page, paged.pages, paged.orders.length, paged.total], [2, 2, 1, 3]);
+    const staged = (await get('/api/analyzers/im/staged?limit=1')).body;
+    assert.equal(staged.samples.length, 1);
+    assert.ok(staged.total >= 2);
+    const wire = (await get('/api/analyzers/im/wire?limit=3')).body;
+    assert.equal(wire.wire.length, 3);
+    assert.ok(wire.total >= 3);
+    assert.ok(Array.isArray((await get('/api/analyzers/im/orders')).body.orders), 'the unparameterised call is unchanged');
+
+    // The machine page itself, and an unknown machine.
+    const page = await get('/machine/im');
+    assert.equal(page.status, 200);
+    assert.ok(String(page.body).includes("const MACHINE = 'im'"));
+    for (const m of String(page.body).matchAll(/<script>([\s\S]*?)<\/script>/g)) new Function(m[1]!);
+    const nope = await get('/machine/nope');
+    assert.deepEqual([nope.status, nope.location], [302, '/']);
+    console.log('✓ history views: per-link message lists, track a tube, 7-day wire pages, latest-20 tabs, machine page');
   }
 
   // ---- 5) a machine with one connection reports no channels -----------------

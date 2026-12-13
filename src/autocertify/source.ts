@@ -62,6 +62,9 @@ export interface CertifySource {
 /** Oracle refuses an IN list longer than 1000 entries; batches stay below it. */
 export const IN_CHUNK = 900;
 
+/** The HIS database login, and each query after it, may take this long. */
+export const ORACLE_STEP_SECONDS = 60;
+
 /** Split ids into IN_CHUNK-sized slices. */
 export function chunks<T>(items: T[], size = IN_CHUNK): T[][] {
   const out: T[][] = [];
@@ -199,18 +202,32 @@ async function loadOracle(): Promise<OracleDb> {
  */
 export class OracleCertifySource implements CertifySource {
   private conn: import('oracledb').Connection | null = null;
+  private closed = false;
 
   constructor(private readonly cfg: AutoCertifyConfig) {}
 
   private async connection(): Promise<import('oracledb').Connection> {
     if (this.conn) return this.conn;
     const oracledb = await loadOracle();
-    this.conn = await oracledb.getConnection({
+    // The login and every query are bounded. On 2026-12-14 the HIS database
+    // accepted this PC's TCP connection and then never answered the login:
+    // with no limit the run waited for ever, and no later run could start.
+    const conn = await oracledb.getConnection({
       user: this.cfg.oracle.user,
       password: this.cfg.oracle.password,
       connectString: this.cfg.oracle.connectString,
-    });
-    return this.conn;
+      connectTimeout: ORACLE_STEP_SECONDS,
+      transportConnectTimeout: 20,
+    } as import('oracledb').ConnectionAttributes);
+    conn.callTimeout = ORACLE_STEP_SECONDS * 1000;
+    // The run gave up on this source while the login was still in flight:
+    // do not leave the session open on the HIS database.
+    if (this.closed) {
+      await conn.close().catch(() => {});
+      throw new Error('the HIS database login finished after the run had given up on it');
+    }
+    this.conn = conn;
+    return conn;
   }
 
   private async rows(sql: string, binds: Record<string, string | number>): Promise<Record<string, unknown>[]> {
@@ -303,6 +320,7 @@ export class OracleCertifySource implements CertifySource {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     const c = this.conn;
     this.conn = null;
     if (c) await c.close().catch(() => {});

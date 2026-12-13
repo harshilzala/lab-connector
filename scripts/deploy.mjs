@@ -93,7 +93,9 @@ run('pm2', ['save', '--force'], { cwd: TARGET, env, stdio: 'ignore' });
 
 step(6, 'checking the startup');
 const outLog = join(logDir, 'lab-interface.out.log');
-const deadline = Date.now() + 45_000;
+// Startup reads every staged result store first: ~75 s on 2026-12-14 at the
+// Ahmedabad site, so 45 s reported a healthy start as a failure.
+const deadline = Date.now() + 120_000;
 let started = null;
 while (Date.now() < deadline) {
   await new Promise((r) => setTimeout(r, 2000));
@@ -120,7 +122,7 @@ while (Date.now() < deadline) {
     break;
   }
 }
-if (!started) die(`no "lab-connector started" in ${outLog} within 45 s — check pm2 logs ${APP}`);
+if (!started) die(`no "lab-connector started" in ${outLog} within 120 s — check pm2 logs ${APP}`);
 console.log(`        lab-connector started — ${started.runtimes} analyzer runtime(s) up`);
 if (started.errors.length) {
   console.log(`        ${started.errors.length} error line(s) at startup:`);

@@ -148,7 +148,13 @@ const fetchTransport: CertifyTransport = {
 
 const RESPONSE_CAP = 500;
 
+/** After a failed or stuck run the job rests this long, then starts again. */
+export const RETRY_AFTER_FAILURE_MS = 60_000;
+
 export class AutoCertifyService {
+  /** How long one database step may take before the run gives up on it.
+   *  A field, not a constant, so a test need not wait a real minute. */
+  stepTimeoutMs = 60_000;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private paused = false;
@@ -282,11 +288,33 @@ export class AutoCertifyService {
   }
 
   private async tick(): Promise<void> {
+    let failed = false;
     try {
-      if (!this.paused && !this.running) await this.run(false);
+      if (!this.paused && !this.running) failed = !!(await this.run(false)).error;
+    } catch {
+      failed = true;
     } finally {
-      this.schedule(this.cfg.intervalSeconds * 1000);
+      // A run that failed or got stuck: the job stays off for a minute, then
+      // starts again by itself. Never sooner than the normal interval.
+      this.schedule(failed ? Math.max(RETRY_AFTER_FAILURE_MS, this.cfg.intervalSeconds * 1000) : this.cfg.intervalSeconds * 1000);
     }
+  }
+
+  /**
+   * A database step that does not answer inside a minute is given up on, so
+   * a run can never sit "running" for ever and block every run after it. The
+   * driver has its own limits (source.ts); this one holds whatever it does.
+   */
+  private bounded<T>(step: Promise<T>, what: string): Promise<T> {
+    let timer: NodeJS.Timeout;
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${what} did not answer within ${this.stepTimeoutMs / 1000} s — stopped; trying again in ${RETRY_AFTER_FAILURE_MS / 1000} s`)),
+        this.stepTimeoutMs,
+      );
+      timer.unref();
+    });
+    return Promise.race([step, limit]).finally(() => clearTimeout(timer));
   }
 
   private async run(manual: boolean): Promise<AutoCertifyRun> {
@@ -306,14 +334,14 @@ export class AutoCertifyService {
     this.dayLog?.append(JSON.stringify({ at: run.startedAt, event: 'run-started', manual }));
     const source = this.makeSource();
     try {
-      const results = await source.pendingResults();
+      const results = await this.bounded(source.pendingResults(), 'the HIS database (login and the ready-results query)');
       run.found = results.length;
       if (results.length) this.logger.info({ found: results.length, manual }, 'auto certify: results ready');
       this.forgetOldConfirmations();
 
       // Both parameter lookups for the whole run first: two database round
       // trips (per IN_CHUNK results) instead of two per result.
-      const { blocking, params } = await this.parameterLookups(source, results);
+      const { blocking, params } = await this.bounded(this.parameterLookups(source, results), 'the HIS database (parameter lookups)');
 
       await this.eachConcurrently(results, async (r) => {
         if (r.hasParameter) {
@@ -331,7 +359,8 @@ export class AutoCertifyService {
       run.error = err instanceof Error ? err.message : String(err);
       this.logger.error({ err: run.error }, 'auto certify run failed');
     } finally {
-      await source.close();
+      // Closing must not be able to hold the run open either.
+      await Promise.race([source.close().catch(() => {}), new Promise<void>((r) => setTimeout(r, 5000).unref())]);
       run.finishedAt = new Date().toISOString();
       this.totals.runs++;
       this.running = false;

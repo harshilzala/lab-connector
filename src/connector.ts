@@ -288,6 +288,27 @@ export class Connector implements AdminBackend {
     return this.runtimes.get(id)?.recentWire() ?? null;
   }
 
+  /** The on-disk wire log of the last days, newest first (machine page, IM page). */
+  wireHistory(id: string, days?: number) {
+    return this.runtimes.get(id)?.wireHistory(days) ?? null;
+  }
+
+  hasResultChannel(id: string) {
+    return this.runtimes.get(id)?.hasResultChannel() ?? false;
+  }
+
+  /** Every stored order touched since `sinceMs`, newest first. */
+  ordersSince(id: string, sinceMs: number) {
+    return this.runtimes.get(id)?.ordersView(Number.MAX_SAFE_INTEGER, sinceMs) ?? null;
+  }
+
+  /** The whole upload queue, not just its first hundred items. */
+  spoolAll(id: string) {
+    const rt = this.runtimes.get(id);
+    if (!rt) return null;
+    return { pending: rt.spoolPending(100_000), failed: rt.spoolFailed(100_000) };
+  }
+
   spool(id: string) {
     const rt = this.runtimes.get(id);
     if (!rt) return null;

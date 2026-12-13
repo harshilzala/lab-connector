@@ -22,6 +22,7 @@
 // Run: npx tsx test/auto-certify.test.ts
 // =============================================================================
 import assert from 'node:assert/strict';
+import { RETRY_AFTER_FAILURE_MS } from '../src/autocertify/service.js';
 import { AutoCertifyService, portalVerdict, type CertifyTransport } from '../src/autocertify/service.js';
 import {
   buildAllParametersBatchQuery,
@@ -220,6 +221,38 @@ await check('a database error ends the run with the error and still closes', asy
   const run = await svc.runNow();
   assert.equal(run.error, 'ORA-12541: no listener');
   assert.equal(source.closed, 1);
+});
+
+await check('a database that never answers cannot hold a run open: it is stopped, and the next run starts', async () => {
+  // 2026-12-14: the HIS database took this PC's connection and never answered
+  // the login. The run stayed "running" for ever and no later run could start.
+  const source = new FakeSource([], {});
+  let asked = 0;
+  source.pendingResults = () => {
+    asked++;
+    return new Promise<CertifyCandidate[]>(() => {}); // never settles
+  };
+  source.close = async () => {
+    source.closed++;
+    await new Promise<void>(() => {}); // a close that hangs too
+  };
+  const svc = new AutoCertifyService(cfg(), silent, { source: () => source, transport: new FakePortal(() => ({ status: 200, body: '' })) });
+  svc.stepTimeoutMs = 80;
+  // The service's own timers never hold a process open; with a source that
+  // never settles, this one keeps the test alive until they fire.
+  const alive = setInterval(() => {}, 50);
+  const started = Date.now();
+  const run = await svc.runNow();
+  assert.match(run.error ?? '', /HIS database .* did not answer within 0\.08 s — stopped; trying again in 60 s/);
+  assert.ok(run.finishedAt, 'the run is finished, not left running');
+  assert.equal(svc.snapshot().running, false, 'the job is free again');
+  assert.ok(Date.now() - started < 8000, 'and it did not wait on the hung close for long');
+  // Refused with "a run is already in progress" before; now it simply runs.
+  const again = await svc.runNow();
+  assert.equal(asked, 2, 'the next run asks the database again');
+  assert.ok(again.error);
+  assert.equal(RETRY_AFTER_FAILURE_MS, 60_000, 'a failed run is retried after one minute');
+  clearInterval(alive);
 });
 
 await check('preview reads but never calls the portal', async () => {

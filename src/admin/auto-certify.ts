@@ -95,6 +95,37 @@ table.t td.resp { max-width:360px; color:var(--mut); font-size:12px; word-break:
 .kind.parameter { background:var(--plum-soft); color:var(--plum-600); }
 .empty { padding:28px 16px; text-align:center; color:var(--mut); font-size:13px; }
 
+/* ---- recent messages under each IM channel card ---- */
+.msgs-head { display:flex; align-items:center; gap:10px; padding:10px 18px; border-top:1px solid var(--line); background:#fbfbfc; }
+.msgs-head h3 { font-size:13px; }
+.msgs-head .note { font-size:12px; color:var(--mut); }
+.msgs-head a { margin-left:auto; font-size:12.5px; font-weight:800; color:var(--teal-700); text-decoration:none; white-space:nowrap; }
+.msgs-head a:hover { text-decoration:underline; }
+.msgs { list-style:none; margin:0; padding:0; max-height:420px; overflow:auto; border-top:1px solid var(--line); }
+.msgs li { border-bottom:1px solid var(--line); }
+.msgs li:last-child { border-bottom:0; }
+.msgs details > summary { list-style:none; cursor:pointer; display:grid; grid-template-columns:auto auto auto minmax(0,1fr); gap:4px 10px; align-items:baseline; padding:8px 18px; font-size:12.5px; }
+.msgs details > summary::-webkit-details-marker { display:none; }
+.msgs details[open] > summary { background:#f7f6f7; }
+.msgs .t { color:var(--mut); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.msgs .ty { font:700 11.5px/1.4 "Cascadia Mono",Consolas,monospace; color:var(--plum-600); white-space:nowrap; }
+.msgs .bc { font:700 12px/1.4 "Cascadia Mono",Consolas,monospace; color:var(--ink); cursor:pointer; white-space:nowrap; }
+.msgs .bc:hover { color:var(--teal-700); text-decoration:underline; }
+.msgs .d { color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.msgs .d.bad { color:var(--bad); font-weight:700; }
+.msgs pre { margin:0; padding:8px 18px 12px; font:11.5px/1.5 "Cascadia Mono",Consolas,monospace; white-space:pre-wrap; word-break:break-all; background:#f7f6f7; }
+.io { font-weight:800; font-size:10px; letter-spacing:.4px; padding:1px 6px; border-radius:5px; }
+.io.IN { background:var(--teal-soft); color:var(--teal-700); }
+.io.OUT { background:var(--plum-soft); color:var(--plum-600); }
+
+/* ---- track a tube ---- */
+.trail-form { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+.trail-form input { flex:1 1 260px; padding:9px 12px; border:1px solid var(--line); border-radius:8px; font:700 14px/1.2 "Cascadia Mono",Consolas,monospace; }
+.chip.ok { background:var(--ok-soft); color:var(--ok); }
+.chip.warn { background:var(--warn-soft); color:var(--warn); }
+.verdict { margin:0 0 12px; }
+.kv .v .chip:first-child { margin-left:0; }
+
 footer.pagefoot { padding:16px 24px 28px; text-align:center; font-size:12.5px; color:var(--mut); }
 
 @media (max-width:900px) { .cols { grid-template-columns:1fr; } }
@@ -147,6 +178,17 @@ ${renderSidebar('auto-certify', { autoCertify: true })}
   <div id="imArea" style="display:none">
   <div class="section-head"><h2>IM channels</h2><span class="note">orders out to IM &middot; results back in</span></div>
   <section class="cols" id="channels"></section>
+
+  <section class="card" style="margin:0 0 22px">
+    <div class="card-head"><h2>Track a tube</h2><span class="note">every order, acknowledgement, status and result for one barcode &middot; last 7 days</span></div>
+    <div class="card-body">
+      <form class="trail-form" id="trailForm" autocomplete="off">
+        <input id="trailInput" placeholder="Barcode, e.g. LB2612130011" spellcheck="false" />
+        <button class="btn btn-primary btn-sm" type="submit">Track</button>
+      </form>
+      <div id="trailOut"><div class="mut" style="font-size:12.5px">Type a barcode, or click one in the message lists above.</div></div>
+    </div>
+  </section>
   </div>
 
   <!-- Hidden when the certify job is switched off and the page is only open
@@ -198,11 +240,22 @@ ${renderSidebar('auto-certify', { autoCertify: true })}
 <footer class="pagefoot">Zydus Hospitals &middot; HMIS Lab Connector &middot; Auto Certify</footer>
 
 <script>
-const state = { filter: 'all', data: null };
+// msgs: per IM machine, its latest messages on each link (/messages).
+// openMsg: which of those rows the operator has expanded, kept across the 5s
+// refresh, which rebuilds the cards.
+const state = { filter: 'all', data: null, msgs: {}, openMsg: {}, imId: null };
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function time(iso) { return iso ? new Date(iso).toLocaleTimeString() : '\\u2014'; }
 function stamp(iso) { return iso ? new Date(iso).toLocaleString() : '\\u2014'; }
+// The date is added when it is not today: the lists reach back 7 days.
+function when(iso) {
+  if (!iso) return '\\u2014';
+  const d = new Date(iso);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString()
+    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString();
+}
 
 // Any 401 means the session lapsed while the page sat open — bounce to sign-in.
 async function j(url, opts) {
@@ -314,7 +367,7 @@ function orderCard(m) {
     note = 'The connector dials IM. An order counts as sent only when IM answers <code>MSA|AA</code>.';
   }
   return '<div class="card"><div class="card-head"><span class="dir out">out</span><h2>Order channel</h2><span class="note">orders sent to IM</span>' + linkPill(o) + '</div>' +
-    '<div class="card-body">' + body + '</div><div class="chan-note">' + note + '</div></div>';
+    '<div class="card-body">' + body + '</div><div class="chan-note">' + note + '</div>' + (o ? msgList(m, 'orders') : '') + '</div>';
 }
 // Where IM's results are filed: HINAI, GenX, or both side by side. The API
 // sends lane names only ("hinai" / "genx"); they are spelled here.
@@ -362,14 +415,111 @@ function resultCard(m) {
     note = 'IM dials the connector. Each result is joined to the order that went out and filed in HMIS.';
   }
   return '<div class="card"><div class="card-head"><span class="dir in">in</span><h2>Result channel</h2><span class="note">orders received back with results</span>' + linkPill(r) + '</div>' +
-    '<div class="card-body">' + body + '</div><div class="chan-note">' + note + '</div></div>';
+    '<div class="card-body">' + body + '</div><div class="chan-note">' + note + '</div>' + (r ? msgList(m, 'results') : '') + '</div>';
+}
+// The latest messages on one link, newest first: one line each (time,
+// direction, message type, tube, what it said), the raw HL7 on a click. A
+// barcode click tracks that tube below. "View all" opens the machine page on
+// this link's frames of the last 7 days.
+function msgList(m, channel) {
+  if (!m) return '';
+  const data = state.msgs[m.id];
+  const rows = data ? (data[channel] || []) : null;
+  const label = channel === 'orders' ? 'Recent order messages' : 'Recent result messages';
+  const href = '/machine/' + encodeURIComponent(m.id) + '?tab=wire&channel=' + channel;
+  const head = '<div class="msgs-head"><h3>' + label + '</h3><span class="note">' +
+    (rows ? 'latest ' + rows.length : 'loading\\u2026') + '</span><a href="' + href + '">View all &mdash; last 7 days &#8599;</a></div>';
+  if (!rows) return head;
+  if (!rows.length) return head + '<div class="empty">No messages on this link in the last 7 days.</div>';
+  return head + '<ul class="msgs">' + rows.map(r => {
+    const key = channel + '|' + r.at + '|' + r.direction + '|' + r.controlId;
+    const bad = r.ack && r.ack !== 'AA' && r.ack !== 'CA';
+    return '<li><details data-key="' + esc(key) + '"' + (state.openMsg[key] ? ' open' : '') + '><summary>' +
+      '<span class="t" title="' + esc(stamp(r.at)) + '">' + esc(when(r.at)) + '</span>' +
+      '<span class="io ' + esc(r.direction) + '">' + esc(r.direction) + '</span>' +
+      '<span class="ty">' + esc(r.type) + '</span>' +
+      '<span class="d' + (bad ? ' bad' : '') + '" title="' + esc(r.detail) + '">' +
+      (r.barcode ? '<span class="bc" data-track="' + esc(r.barcode) + '" title="Track this tube">' + esc(r.barcode) + '</span> ' : '') +
+      esc(r.detail) + '</span></summary><pre>' + esc(r.text) + '</pre></details></li>';
+  }).join('') + '</ul>';
 }
 function renderChannels(list) {
   // One pair of cards per two-channel machine; a pair of empty ones when the
   // block is not in config.json yet, so the page says what is missing.
   const machines = (list || []).length ? list : [null];
-  document.getElementById('channels').innerHTML = machines.map(m => orderCard(m) + resultCard(m)).join('');
+  const el = document.getElementById('channels');
+  // The 5s refresh rebuilds the cards: keep each message list's scroll place.
+  const lists = () => (el.querySelectorAll ? Array.from(el.querySelectorAll('.msgs')) : []);
+  const scrolls = lists().map(x => x.scrollTop);
+  el.innerHTML = machines.map(m => orderCard(m) + resultCard(m)).join('');
+  lists().forEach((x, i) => { if (scrolls[i]) x.scrollTop = scrolls[i]; });
 }
+document.addEventListener('toggle', function (e) {
+  const d = e.target;
+  if (d && d.tagName === 'DETAILS' && d.dataset && d.dataset.key && d.closest('#channels')) state.openMsg[d.dataset.key] = d.open;
+}, true);
+document.addEventListener('click', function (e) {
+  const b = e.target && e.target.closest ? e.target.closest('[data-track]') : null;
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  track(b.dataset.track);
+  document.getElementById('trailForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}, true);
+
+// ---- track a tube -----------------------------------------------------------
+// Everything for one barcode: each order sent and IM's answer to it, every
+// status the analyzer reported, every result, and what of it reached HMIS.
+// The verdict line says in plain words where the tube stopped.
+const KIND = { 'order': 'Order sent', 'order-ack': 'IM answered', 'status': 'Analyzer status', 'result': 'Results', 'result-ack': 'Connector acknowledged', 'other': '' };
+async function track(barcode) {
+  barcode = String(barcode || '').trim();
+  const out = document.getElementById('trailOut');
+  if (!barcode) return;
+  if (!state.imId) { out.innerHTML = '<div class="msg error">No IM machine is running.</div>'; return; }
+  document.getElementById('trailInput').value = barcode;
+  out.innerHTML = '<div class="empty">Reading the wire log\\u2026</div>';
+  const r = await j('/api/analyzers/' + encodeURIComponent(state.imId) + '/trail/' + encodeURIComponent(barcode)).catch(err => ({ error: String(err.message || err) }));
+  if (r.error) { out.innerHTML = '<div class="msg error">' + esc(r.error) + '</div>'; return; }
+  const accepted = r.lastAck === 'AA' || r.lastAck === 'CA';
+  const cls = (r.orderSends && accepted && r.resulted.length && !r.missing.length) ? 'ok'
+    : (!r.events.length || (r.lastAck && !accepted)) ? 'error' : 'info';
+  const okChips = (list) => (list || []).length ? list.map(c => '<span class="chip ok">' + esc(c) + '</span>').join('') : '<span class="mut">none</span>';
+  const warnChips = (list) => (list || []).length ? list.map(c => '<span class="chip warn">' + esc(c) + '</span>').join('') : '<span class="mut">none</span>';
+  let hmis;
+  if (!r.order) hmis = kv('HMIS order', '<span class="mut">not in the order store</span>');
+  else hmis = kv('HMIS order rows', r.order.rows.map(x => '<span class="chip ' + (x.downloaded ? 'ok' : 'warn') + '" title="' + (x.downloaded ? 'sent to IM' : 'not sent to IM') + '">' + esc(x.identifier) + '</span>').join(''));
+  let filed;
+  if (!r.result) filed = kv('Filed to HMIS', '<span class="mut">no results held for this tube</span>');
+  else filed = kv('Filed to HMIS', esc(r.result.filed + ' of ' + r.result.total) + (r.result.waiting ? ' <span class="mut">&middot; waiting: ' + esc((r.result.waitingCodes || []).join(', ')) + '</span>' : ''));
+  let html = '<div class="msg ' + cls + ' verdict"><strong>' + esc(r.barcode) + ':</strong> ' + esc(r.verdict) + '</div>' +
+    '<div class="cols" style="margin:0 0 12px"><div>' +
+      kv('Order messages sent', esc(r.orderSends)) +
+      kv('Last answer from IM', r.lastAck ? '<span class="mono">MSA ' + esc(r.lastAck) + '</span>' : '<span class="mut">none</span>') +
+      kv('Last analyzer status', r.lastStatus ? esc(r.lastStatus) : '<span class="mut">none reported</span>') +
+      kv('Tests ordered', chips(r.ordered)) +
+    '</div><div>' +
+      kv('Results received', okChips(r.resulted)) +
+      kv('Ordered, no result yet', warnChips(r.missing)) +
+      hmis + filed +
+    '</div></div>';
+  html += r.events.length
+    ? '<div class="table-wrap"><table class="t"><thead><tr><th>Time</th><th>Link</th><th>Dir</th><th>Message</th><th>Step</th><th>What</th></tr></thead><tbody>' +
+      r.events.map(x => '<tr>' +
+        '<td class="mono" title="' + esc(stamp(x.at)) + '">' + esc(when(x.at)) + '</td>' +
+        '<td>' + (x.channel === 'orders' ? 'order' : 'result') + '</td>' +
+        '<td><span class="io ' + esc(x.direction) + '">' + esc(x.direction) + '</span></td>' +
+        '<td class="mono">' + esc(x.type) + '</td>' +
+        '<td>' + esc(KIND[x.kind] || '') + '</td>' +
+        '<td><details><summary>' + esc(x.detail) + '</summary><pre class="mono" style="white-space:pre-wrap;word-break:break-all;margin:6px 0 0">' + esc(x.text) + '</pre></details></td>' +
+        '</tr>').join('') + '</tbody></table></div>'
+    : '';
+  out.innerHTML = html;
+}
+document.getElementById('trailForm').onsubmit = function (e) {
+  e.preventDefault();
+  track(document.getElementById('trailInput').value);
+};
 
 function renderHistory(list) {
   const shown = list.filter(a => state.filter === 'all' || (state.filter === 'ok' ? a.ok : !a.ok));
@@ -401,7 +551,16 @@ async function refresh() {
     const showCertify = data.status.enabled || !hasIm;
     document.getElementById('imArea').style.display = hasIm ? '' : 'none';
     document.getElementById('certifyArea').style.display = showCertify ? '' : 'none';
-    if (hasIm) renderChannels(data.channels);
+    if (hasIm) {
+      state.imId = data.channels[0].id;
+      await Promise.all(data.channels.map(async c => {
+        try {
+          const m = await j('/api/analyzers/' + encodeURIComponent(c.id) + '/messages?limit=20');
+          if (!m.error) state.msgs[c.id] = m;
+        } catch (e) { /* the cards still render; the list says loading */ }
+      }));
+      renderChannels(data.channels);
+    }
     renderStats(data.status);
     renderLastRun(data.status);
     renderSettings(data.status);

@@ -38,6 +38,7 @@ import { encodeTestCode } from '../codec/kermit/vitros250.js';
 import { OrderStore, ORDER_RETENTION_DAYS, codeKey, type StoredOrder } from '../orders/store.js';
 import { ParameterCatalogue } from '../orders/parameters.js';
 import { WireAudit } from './wire-audit.js';
+import { HISTORY_DAYS, readWireHistory } from './wire-history.js';
 import { PatientHistory, type HistoryPatient } from './patient-history.js';
 import { DailyLogFile } from '../maintenance/daily-log.js';
 
@@ -113,6 +114,8 @@ export interface WireLogEntry {
   text: string;
   /** Packet-level exchange behind the frame, where the protocol has one. */
   trace?: string;
+  /** Two-channel machine (IM): the link the frame crossed. */
+  channel?: 'orders' | 'results';
 }
 
 export interface AnalyzerStatus {
@@ -564,7 +567,7 @@ export class AnalyzerRuntime {
         stored.then(onStored, (e: Error) => this.log.error({ err: e.message }, 'message not stored — source left in place for a retry'));
       }
     });
-    this.link.on('wire', (w: WireEvent) => this.recordWire(w));
+    this.link.on('wire', (w: WireEvent) => this.recordWire(w, cfg.resultTransport ? 'orders' : undefined));
     this.link.on('error', (e: Error) => this.log.error({ err: e.message }, 'protocol link error'));
 
     // Two-channel machine: a second link that only ever receives. It shares
@@ -588,7 +591,7 @@ export class AnalyzerRuntime {
       // Counted inside onMessage, after the sample id is trimmed to the HMIS
       // barcode, so the console names the tube as it was filed.
       this.resultLink.on('message', (m: ParsedMessage) => void this.onMessage(m, { resultChannel: true }));
-      this.resultLink.on('wire', (w: WireEvent) => this.recordWire(w));
+      this.resultLink.on('wire', (w: WireEvent) => this.recordWire(w, 'results'));
       this.resultLink.on('error', (e: Error) => log.error({ err: e.message }, 'result channel link error'));
     } else {
       this.resultTransport = null;
@@ -828,7 +831,7 @@ export class AnalyzerRuntime {
     this.sweepTimer = setInterval(sweep, ORDER_SWEEP_INTERVAL_MS);
 
     if (this.cfg.orderPoll.enabled) {
-      const { intervalMs, lookbackDays, download } = this.cfg.orderPoll;
+      const { intervalMs, lookbackDays, download, since } = this.cfg.orderPoll;
       this.pollTimer = setTimeout(() => {
         void this.pollOrders();
         this.pollTimer = setInterval(() => void this.pollOrders(), intervalMs);
@@ -840,6 +843,7 @@ export class AnalyzerRuntime {
           siteIds: this.siteIds().map((s) => s ?? null),
           intervalMs,
           lookbackDays,
+          since,
           download,
         },
         'order polling enabled',
@@ -1055,7 +1059,9 @@ export class AnalyzerRuntime {
       const calls: { eqCode: string; result: Promise<Fetched> }[] = [];
       for (const eqCode of this.equipmentCodes()) {
         for (const siteId of sites) {
-          for (let daysAgo = 0; daysAgo <= days; daysAgo++) {
+          // `since`: the date is a lower bound, so the oldest day alone covers
+          // the window (see config orderPoll.since).
+          for (let daysAgo = this.cfg.orderPoll.since ? days : 0; daysAgo <= days; daysAgo++) {
             const result: Promise<Fetched> = gw
               .getPending({
                 sampleId: '',
@@ -1364,6 +1370,26 @@ export class AnalyzerRuntime {
     return this.wireLog.slice(-limit);
   }
 
+  /** Frames in memory right now (the ring the dashboard tab reads). */
+  wireCount(): number {
+    return this.wireLog.length;
+  }
+
+  /** True for a two-channel machine (IM): orders out on one link, results in on another. */
+  hasResultChannel(): boolean {
+    return !!this.cfg.resultTransport;
+  }
+
+  /**
+   * Every frame of the last `days` days from the on-disk wire log, newest
+   * first. Falls back to the in-memory ring when the wire log is not written
+   * to disk.
+   */
+  wireHistory(days = HISTORY_DAYS): WireLogEntry[] {
+    if (!this.wireAudit) return [...this.wireLog].reverse();
+    return readWireHistory(this.wireAudit.basePath(), days);
+  }
+
   /** Empties the in-memory wire log so the operator can watch one exchange in
    *  isolation. The rolling file log keeps the full record either way. */
   clearWire(): void {
@@ -1402,7 +1428,7 @@ export class AnalyzerRuntime {
   }
 
   /** The stored orders, newest first, each HMIS row marked sync / no-sync. */
-  ordersView(limit = 50): OrderView[] {
+  ordersView(limit = 50, sinceMs = 0): OrderView[] {
     const cfg = {
       allowTestCodes: this.cfg.allowTestCodes,
       ignoreTestCodes: this.cfg.ignoreTestCodes,
@@ -1414,6 +1440,7 @@ export class AnalyzerRuntime {
     };
     return this.orders
       .list()
+      .filter((o) => !sinceMs || Date.parse(o.updatedAt) >= sinceMs)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit)
       .map((o) => {
@@ -2631,9 +2658,10 @@ export class AnalyzerRuntime {
     return this.cfg.transport.type === 'tcp' ? String(this.cfg.transport.port) : '';
   }
 
-  private recordWire(w: WireEvent): void {
+  private recordWire(w: WireEvent, channel?: 'orders' | 'results'): void {
     const entry: WireLogEntry = { at: new Date().toISOString(), direction: w.direction, text: w.text };
     if (w.trace) entry.trace = w.trace;
+    if (channel) entry.channel = channel;
     this.wireLog.push(entry);
     if (this.wireLog.length > 200) this.wireLog.shift();
     this.wireAudit?.record(entry);
