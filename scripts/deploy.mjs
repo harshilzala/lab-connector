@@ -17,7 +17,7 @@
 //   6. read the fresh startup block and fail loudly if it did not come up
 // =============================================================================
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -98,7 +98,16 @@ let started = null;
 while (Date.now() < deadline) {
   await new Promise((r) => setTimeout(r, 2000));
   if (!existsSync(outLog)) continue;
-  const fresh = readFileSync(outLog, 'utf8')
+  // Only the tail: the whole log can be many GB (10.7 GB on 2026-12-13 without
+  // pm2-logrotate), past what readFileSync can return as one string.
+  const fd = openSync(outLog, 'r');
+  const size = fstatSync(fd).size;
+  const len = Math.min(size, 4 * 1024 * 1024);
+  const tail = Buffer.alloc(len);
+  readSync(fd, tail, 0, len, size - len);
+  closeSync(fd);
+  const fresh = tail
+    .toString('utf8')
     .split('\n')
     .filter((l) => {
       const t = /"time":(\d+)/.exec(l);

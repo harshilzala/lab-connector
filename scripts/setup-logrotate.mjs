@@ -41,7 +41,8 @@ const pm2 = (args, quiet = true) => {
 
 /** pm2 keeps module settings here; reading it beats parsing `pm2 conf`. */
 function currentConfig() {
-  const file = join(homedir(), '.pm2', 'module_conf.json');
+  // The deploy folder runs its own PM2 home (deploy.mjs: PM2_HOME=<deploy>\.pm2).
+  const file = join(process.env.PM2_HOME || join(homedir(), '.pm2'), 'module_conf.json');
   if (!existsSync(file)) return {};
   try {
     return JSON.parse(readFileSync(file, 'utf8'))[MODULE] ?? {};

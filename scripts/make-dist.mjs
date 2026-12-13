@@ -18,9 +18,12 @@
 // between "readable in Notepad" and "someone has to want it".
 //
 // serialport and oracledb stay OUT of the bundle on purpose. Both are imported
-// dynamically and both are optional — a site that runs neither never needs
-// them, and one that does installs them in the deploy folder (README-DEPLOY).
-// Bundling them is not possible anyway: serialport ships native .node binaries.
+// dynamically, and bundling is not possible anyway: serialport ships native
+// .node binaries. Instead the build INSTALLS them into the deploy folder's
+// node_modules (step 3), pinned to the versions installed in this checkout:
+// oracledb always (Auto Certify, pure JS in Thin mode), serialport only when
+// config.json wires a serial transport. A deploy whose Auto Certify cannot load
+// oracledb is a build failure, not something found at the site later.
 // =============================================================================
 import * as esbuild from 'esbuild';
 import { spawnSync } from 'node:child_process';
@@ -107,7 +110,7 @@ createRequire(import.meta.url)('./index.cjs');
 `,
   'utf8',
 );
-console.log(`  [1/5] bundled dist\\index.cjs  ${(bundleBytes / 1024).toFixed(0)} KB  (+ dist\\index.js shim)`);
+console.log(`  [1/6] bundled dist\\index.cjs  ${(bundleBytes / 1024).toFixed(0)} KB  (+ dist\\index.js shim)`);
 
 // ---- 2. the manifest PM2 and Node need --------------------------------------
 // "type": "module" is not optional: the bundle is ESM and is named .js, so Node
@@ -115,6 +118,31 @@ console.log(`  [1/5] bundled dist\\index.cjs  ${(bundleBytes / 1024).toFixed(0)}
 // dies on the first `import` with "Cannot use import statement outside a
 // module". The build script is a friendly no-op rather than absent, because
 // magic-start.bat /build calls `npm run build` and checks the exit code.
+//
+// `dependencies` lists the runtime packages kept out of the bundle, so that
+// step 3 (and a plain `npm install` in the deploy folder) puts them there.
+// Each is pinned to the exact version installed in this checkout — the one the
+// tests ran against — falling back to package.json's range.
+const runtimeDeps = {};
+const installedVersion = (name) => {
+  const p = join(ROOT, 'node_modules', name, 'package.json');
+  return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')).version : null;
+};
+const declared = { ...(pkg.optionalDependencies ?? {}), ...(pkg.dependencies ?? {}) };
+const pin = (name) => {
+  const v = installedVersion(name) ?? declared[name];
+  if (!v) throw new Error(`${name} is neither installed in the checkout nor declared in package.json`);
+  runtimeDeps[name] = v;
+};
+pin('oracledb');
+if (usesSerial(join(ROOT, 'config.json'))) pin('serialport');
+// Install scripts the checkout already trusts (package.json allowScripts) are
+// trusted here too, for the packages being installed and nothing else.
+const allowScripts = Object.fromEntries(
+  Object.entries(pkg.allowScripts ?? {}).filter(([spec]) =>
+    Object.keys(runtimeDeps).some((n) => spec === n || spec.startsWith(`${n}@`) || spec.startsWith(`@${n}/`)),
+  ),
+);
 writeFileSync(
   join(OUT, 'package.json'),
   `${JSON.stringify(
@@ -128,23 +156,48 @@ writeFileSync(
         start: 'node dist/index.js',
         build: 'node -e "console.log(\'This is a run-only deployment — dist/index.js is already built. Rebuild it from the source checkout with: npm run dist\')"',
       },
+      dependencies: runtimeDeps,
+      ...(Object.keys(allowScripts).length ? { allowScripts } : {}),
     },
     null,
     2,
   )}\n`,
   'utf8',
 );
-console.log('  [2/5] package.json written (type: module, build = no-op)');
+console.log(`  [2/6] package.json written (type: module, build = no-op, dependencies: ${Object.entries(runtimeDeps).map(([n, v]) => `${n}@${v}`).join(', ')})`);
 
-// ---- 3. the startup path, unchanged -----------------------------------------
+// ---- 3. runtime packages kept out of the bundle ------------------------------
+// Installed into the deploy folder's own node_modules, which a rebuild never
+// deletes (see the stale list above). `npm install` against the package.json
+// just written adds what is missing, moves a changed pin, and is a quick no-op
+// when everything is already there. Then each package is LOADED from the deploy
+// folder, the same way the connector will load it, so "installed" means usable.
+{
+  const npm = spawnSync('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], { cwd: OUT, stdio: 'inherit', shell: true });
+  const missing = Object.keys(runtimeDeps).filter((name) => {
+    const probe = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(name)})`], { cwd: OUT, stdio: 'ignore' });
+    return probe.status !== 0;
+  });
+  if (npm.status !== 0 || missing.length) {
+    console.error(
+      `\n  installing runtime packages FAILED${missing.length ? ` — cannot load: ${missing.join(', ')}` : ''}.` +
+        `\n  The deployment is built but Auto Certify${runtimeDeps.serialport ? ' and serial analyzers' : ''} would not run.` +
+        `\n  Fix the npm error above (network / proxy), then run \`npm install\` in ${OUT}.\n`,
+    );
+    process.exit(1);
+  }
+  console.log(`  [3/6] node_modules: ${Object.keys(runtimeDeps).join(', ')} installed and loadable`);
+}
+
+// ---- 4. the startup path, unchanged -----------------------------------------
 // ecosystem.config.cjs resolves dist\index.js and the PM2 home against its own
 // __dirname, and every magic script works from %~dp0.. — so both are copied
 // verbatim and simply run from wherever this folder ends up.
 cpSync(join(ROOT, 'ecosystem.config.cjs'), join(OUT, 'ecosystem.config.cjs'));
 cpSync(join(ROOT, 'magic'), join(OUT, 'magic'), { recursive: true });
-console.log('  [3/5] ecosystem.config.cjs + magic\\ copied verbatim');
+console.log('  [4/6] ecosystem.config.cjs + magic\\ copied verbatim');
 
-// ---- 4. this site's configuration -------------------------------------------
+// ---- 5. this site's configuration -------------------------------------------
 // Copied, never generated.
 //
 // config.json: the root checkout's copy is the source of truth and ALWAYS
@@ -195,9 +248,9 @@ if (existsSync(join(ROOT, 'config.sample.json'))) {
   cpSync(join(ROOT, 'config.sample.json'), join(OUT, 'config.sample.json'));
   carried.push('config.sample.json');
 }
-console.log(`  [4/5] ${carried.join(', ') || 'no config files found to carry'}`);
+console.log(`  [5/6] ${carried.join(', ') || 'no config files found to carry'}`);
 
-// ---- 5. runtime state directories -------------------------------------------
+// ---- 6. runtime state directories -------------------------------------------
 // The spool is the connector's durability guarantee: a result that cannot be
 // filed yet waits on disk. Create both up front so a first start never races a
 // missing directory.
@@ -218,7 +271,7 @@ if (existsSync(guardSrc)) {
 }
 
 writeFileSync(join(OUT, 'README-DEPLOY.md'), readme(pkg, bundleBytes), 'utf8');
-console.log('  [5/5] logs\\, spool\\, seal.mjs and README-DEPLOY.md ready');
+console.log('  [6/6] logs\\, spool\\, seal.mjs and README-DEPLOY.md ready');
 
 // A quick census, so the operator can see at a glance that no source shipped.
 const inputs = Object.keys(result.metafile.outputs[Object.keys(result.metafile.outputs)[0]].inputs ?? {});
@@ -242,14 +295,29 @@ if (SEAL) {
   console.log(`  bind it to this machine first with:  node ${join(OUT, 'seal.mjs')}\n`);
 }
 
+/**
+ * Does this config wire a serial analyzer? config.json is JSONC, so line and
+ * block comments are stripped first — a commented-out serial block must not
+ * count. A string holding "//" (a URL) is left alone: the line-comment rule
+ * only matches // that is not preceded by a colon.
+ */
+function usesSerial(file) {
+  if (!existsSync(file)) return false;
+  const text = readFileSync(file, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  return /"type"\s*:\s*"serial"/.test(text);
+}
+
 function readme(pkg, bytes) {
   return `# ${pkg.name} — run-only deployment
 
 Built from source on ${new Date().toISOString().slice(0, 10)}. Version ${pkg.version}.
 
-This folder RUNS the connector. It cannot build it: there is no TypeScript here
-and no \`node_modules\`. \`dist/index.js\` is the whole application bundled into
-one minified file (${(bytes / 1024).toFixed(0)} KB).
+This folder RUNS the connector. It cannot build it: there is no TypeScript here.
+\`dist/index.js\` is the whole application bundled into one minified file
+(${(bytes / 1024).toFixed(0)} KB); \`node_modules\\\` holds only the runtime packages
+that cannot be bundled (see below).
 
 ## Start and stop
 
@@ -283,14 +351,16 @@ patient data that has not been filed.
 
 ## Serial analyzers and Auto Certify
 
-Both are optional and are not in the bundle. Install them here only if this
-site needs them:
+Their packages are not in the bundle. The build installs them into
+\`node_modules\\\` here, pinned in \`package.json\` to the versions the source
+checkout was tested with:
 
-    npm install serialport      # only for a serial (RS-232 / COM) analyzer
-    npm install oracledb        # only for Auto Certify
+    oracledb      always (Auto Certify; Thin mode, no Oracle client needed)
+    serialport    when config.json has a serial (RS-232 / COM) analyzer
 
-Without them the connector runs normally and says so if a serial transport or
-Auto Certify is configured.
+If \`node_modules\\\` is ever lost, run \`npm install\` in this folder to put them
+back. Without them the connector still runs, and says so if a serial transport
+or Auto Certify is configured.
 
 ## Rebuilding
 

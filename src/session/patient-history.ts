@@ -65,21 +65,35 @@ const SCHEMA = [
 // sample's cbc_result rows; a patient = patient_sample.uhid). Older samples'
 // cbc_result rows go; their patient_sample rows stay, because a re-run of an
 // old barcode is still answered from them. Samples without a uhid are never
-// touched. The oldest are picked once into a temp table, then deleted
-// RETENTION_BATCH rows at a time so the first run over the imported legacy
-// data (millions of rows) never holds a long lock. The same SQL is in
-// scripts/cbc-retention.sql for applying by hand — keep the two identical
-// (test/cbc-retention.test.ts compares them).
+// touched. The oldest are picked once into a numbered temp table, then
+// deleted RETENTION_BATCH samples (~60 rows each) per statement, joined
+// through ix_sample_run, so each statement is short and locks only the rows
+// it deletes.
+//
+// It runs READ COMMITTED (the caller's level is put back at the end): under
+// the default REPEATABLE READ the ranking read share-locked every
+// patient_sample row it read, and on 2026-12-13 05:04 and 05:09 the live
+// connector's patient writes timed out behind it. The first version deleted
+// with `WHERE sample_id IN (SELECT … tmp) LIMIT 10000`, which MySQL ran as a
+// full scan of cbc_result per batch: ~20 s a batch over 6.7M rows.
+//
+// The same SQL is in scripts/cbc-retention.sql for applying by hand — keep the
+// two identical (test/cbc-retention.test.ts compares them).
 export const RETENTION_PROC = 'cbc_retention_keep4';
 export const RETENTION_EVENT = 'ev_cbc_retention';
-export const RETENTION_BATCH = 10000;
+/** Samples (tubes) per DELETE statement. */
+export const RETENTION_BATCH = 200;
 
 export const RETENTION_PROCEDURE_SQL = `CREATE PROCEDURE ${RETENTION_PROC}(IN keep_n INT)
 main: BEGIN
-  DECLARE deleted INT DEFAULT 1;
+  DECLARE lo INT DEFAULT 1;
+  DECLARE hi INT DEFAULT 0;
+  DECLARE old_iso VARCHAR(40);
   IF keep_n IS NULL OR keep_n < 1 THEN LEAVE main; END IF;
+  SET old_iso = @@SESSION.transaction_isolation;
+  SET SESSION transaction_isolation = 'READ-COMMITTED';
   DROP TEMPORARY TABLE IF EXISTS tmp_cbc_old;
-  CREATE TEMPORARY TABLE tmp_cbc_old (sample_id VARCHAR(40) NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8
+  CREATE TEMPORARY TABLE tmp_cbc_old (seq INT NOT NULL AUTO_INCREMENT PRIMARY KEY, sample_id VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8
     SELECT sample_id FROM (
       SELECT r.sample_id,
              ROW_NUMBER() OVER (PARTITION BY p.uhid ORDER BY MAX(r.run_at) DESC, r.sample_id DESC) AS rn
@@ -87,11 +101,14 @@ main: BEGIN
        WHERE p.uhid IS NOT NULL AND p.uhid <> ''
        GROUP BY p.uhid, r.sample_id
     ) ranked WHERE rn > keep_n;
-  WHILE deleted > 0 DO
-    DELETE FROM cbc_result WHERE sample_id IN (SELECT sample_id FROM tmp_cbc_old) LIMIT ${RETENTION_BATCH};
-    SET deleted = ROW_COUNT();
+  SELECT IFNULL(MAX(seq), 0) INTO hi FROM tmp_cbc_old;
+  WHILE lo <= hi DO
+    DELETE r FROM cbc_result r JOIN tmp_cbc_old t ON t.sample_id = r.sample_id
+     WHERE t.seq BETWEEN lo AND lo + ${RETENTION_BATCH - 1};
+    SET lo = lo + ${RETENTION_BATCH};
   END WHILE;
   DROP TEMPORARY TABLE IF EXISTS tmp_cbc_old;
+  SET SESSION transaction_isolation = old_iso;
 END`;
 
 export const retentionEventSql = (keep: number) =>

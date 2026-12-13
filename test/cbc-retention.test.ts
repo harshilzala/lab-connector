@@ -62,8 +62,8 @@ const iProc = sqls.findIndex((s) => s === RETENTION_PROCEDURE_SQL);
 const iEvent = sqls.findIndex((s) => /^CREATE EVENT IF NOT EXISTS ev_cbc_retention ON SCHEDULE EVERY 1 DAY STARTS .*02:30:00.* DO CALL cbc_retention_keep4\(4\)$/.test(s));
 assert.ok(iDrop >= 0 && iProc > iDrop && iEvent > iProc, `DROP, CREATE PROCEDURE, CREATE EVENT in order: ${iDrop} ${iProc} ${iEvent}`);
 assert.ok(sqls.some((s) => /^ALTER EVENT ev_cbc_retention DO CALL cbc_retention_keep4\(4\)$/.test(s)), 'event keep count refreshed');
-assert.ok(/ROW_NUMBER\(\) OVER/.test(RETENTION_PROCEDURE_SQL) && /LIMIT 10000/.test(RETENTION_PROCEDURE_SQL));
-console.log(`  ${G} DROP PROCEDURE, CREATE PROCEDURE (window ranking, LIMIT 10000), CREATE EVENT, ALTER EVENT`);
+assert.ok(/ROW_NUMBER\(\) OVER/.test(RETENTION_PROCEDURE_SQL) && /READ-COMMITTED/.test(RETENTION_PROCEDURE_SQL) && /BETWEEN lo AND lo \+ 199/.test(RETENTION_PROCEDURE_SQL));
+console.log(`  ${G} DROP PROCEDURE, CREATE PROCEDURE (window ranking, 200-sample chunks, READ COMMITTED), CREATE EVENT, ALTER EVENT`);
 
 sqls = await startWith({ retentionKeep: 2 });
 assert.ok(sqls.some((s) => /DO CALL cbc_retention_keep4\(2\)$/.test(s)), 'configured keep count is baked into the event');
